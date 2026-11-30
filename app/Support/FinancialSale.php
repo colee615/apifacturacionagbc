@@ -62,6 +62,8 @@ final class FinancialSale
         $receivable = filter_var($sale['es_cuenta_por_cobrar'] ?? $sale['esCuentaPorCobrar'] ?? false, FILTER_VALIDATE_BOOLEAN);
         if ($receivable || strtolower((string) ($sale['canal_operativo'] ?? $sale['canalOperativo'] ?? '')) === 'contrato'
             || trim((string) ($sale['empresa_nombre'] ?? '')) !== '' || trim((string) ($sale['empresa_sigla'] ?? '')) !== '') return 'CONTRATO';
+        $categoryHint = strtoupper(trim((string) ($sale['categoria_financiera'] ?? $sale['financial_category'] ?? '')));
+        if (in_array($categoryHint, ['CONTRATO', 'ECA'], true)) return $categoryHint;
         $eca = false;
         foreach (($sale['detalle'] ?? []) as $item) {
             foreach (['descripcion', 'titulo', 'nombre_servicio', 'servicio', 'nombre', 'resumen_origen.descripcion_servicio'] as $field) {

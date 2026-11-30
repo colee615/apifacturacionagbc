@@ -138,9 +138,10 @@ trait StreamsServiceReports
 
     private function mapServiceReportCartChunk(Collection $cartRows, bool $includeAnnulled, bool $financialOnly = false): Collection
     {
-        // Financial summaries (for example the invoice export) do not use
-        // item descriptions. Avoid loading every cart item for that path.
+        // Financial summaries only load item metadata needed to distinguish
+        // contracts and ECA; they do not load full line amounts or recipients.
         $cartItemsMap = $financialOnly ? [] : $this->serviceReportCartItemsMapFromRows($cartRows);
+        $financialCategoryMap = $financialOnly ? $this->serviceReportFinancialCategoryMapFromCartRows($cartRows) : [];
         $cartFiscalBackfillMap = $this->facturacionCartFiscalBackfillMap($cartRows);
         $seguimientos = $cartRows
             ->map(fn ($cart) => (string) (($cart->codigo_seguimiento_fiscal ?? null) ?: ($cart->codigo_seguimiento ?? '')))
@@ -157,10 +158,14 @@ trait StreamsServiceReports
                 $cartNotificationBackfillMap[(string) (($cart->codigo_seguimiento_fiscal ?? null) ?: ($cart->codigo_seguimiento ?? ''))] ?? null,
                 false
             ))
-            ->map(function (array $payload) use ($cartFiscalBackfillMap, $includeAnnulled) {
+            ->map(function (array $payload) use ($cartFiscalBackfillMap, $financialCategoryMap, $financialOnly, $includeAnnulled) {
+                $cartId = (int) ($payload['cartId'] ?? 0);
+                if ($financialOnly && isset($financialCategoryMap[$cartId])) {
+                    $payload['categoria_financiera'] = $financialCategoryMap[$cartId];
+                }
+
                 if ($includeAnnulled) {
-                    $cartId = (string) ($payload['cartId'] ?? 0);
-                    $linkedVenta = (array) data_get($cartFiscalBackfillMap, $cartId, []);
+                    $linkedVenta = (array) data_get($cartFiscalBackfillMap, (string) $cartId, []);
                     $payload['estado_sufe'] = strtoupper(trim((string) ($linkedVenta['estado_sufe'] ?? '')));
                     $payload['anulada_at'] = $linkedVenta['anulada_at'] ?? data_get($payload, 'anulacion.anuladaAt');
                 }
@@ -196,9 +201,11 @@ trait StreamsServiceReports
 
     private function mapServiceReportVentaChunk(Collection $ventas, bool $includeAnnulled, bool $financialOnly = false): Collection
     {
-        // Financial summaries only need invoice, amount, cashier and payment
-        // state. Loading detalle_ventas/cart items here adds queries and memory
-        // without changing any field used by the financial report.
+        // Keep financial summaries light, but retain the service category so
+        // contract and ECA invoices are not counted as ordinary sales.
+        $financialCategoryMaps = $financialOnly
+            ? $this->serviceReportFinancialCategoryMapsFromRows($ventas)
+            : ['venta' => [], 'cart' => []];
         $detalleMaps = $financialOnly
             ? ['detalle' => [], 'cart' => []]
             : $this->serviceReportDetalleMapsFromRows($ventas);
@@ -221,7 +228,7 @@ trait StreamsServiceReports
         }
         $bridgeCartMetaMap = $this->bridgeCartMetaMapFromVentasRows($ventas, true);
 
-        $payloads = $ventas->map(function (Venta $venta) use ($detalleMaps, $itemsCountMaps, $notificationsMap, $numeroFacturaMap, $numeroFacturaBridgeMap, $bridgeCartMetaMap, $includeAnnulled, $financialOnly) {
+        $payloads = $ventas->map(function (Venta $venta) use ($detalleMaps, $itemsCountMaps, $notificationsMap, $numeroFacturaMap, $numeroFacturaBridgeMap, $bridgeCartMetaMap, $financialCategoryMaps, $includeAnnulled, $financialOnly) {
             $ventaId = (int) $venta->id;
             $cartId = (int) ($venta->origen_venta_id ?? 0);
             $bridgeCart = in_array($venta->origen_venta_tipo, ['facturacion_cart', 'facturacion_cart_remote'], true)
@@ -283,6 +290,12 @@ trait StreamsServiceReports
                 'empresa_sigla' => (string) ($venta->empresa_sigla ?? ''),
                 'status' => $status,
             ];
+
+            $category = $financialCategoryMaps['venta'][$ventaId]
+                ?? ($cartId > 0 ? ($financialCategoryMaps['cart'][$cartId] ?? null) : null);
+            if ($financialOnly && $category !== null) {
+                $payload['categoria_financiera'] = $category;
+            }
 
             {
                 $payload['estado_sufe'] = strtoupper(trim((string) ($venta->estado_sufe ?? '')));
@@ -428,6 +441,108 @@ trait StreamsServiceReports
                 })->values()->all();
             })
             ->toArray();
+    }
+
+    private function serviceReportFinancialCategoryMapFromCartRows(Collection $cartRows): array
+    {
+        $cartIds = $cartRows->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->filter(fn ($id) => $id > 0)
+            ->unique()
+            ->values()
+            ->all();
+
+        return $this->serviceReportFinancialCategoryMapFromCartIds($cartIds);
+    }
+
+    private function serviceReportFinancialCategoryMapFromCartIds(array $cartIds): array
+    {
+        if ($cartIds === [] || ! $this->hasFacturacionCartItemsTable()) {
+            return [];
+        }
+
+        $itemsByCart = DB::table('facturacion_cart_items')
+            ->whereIn('cart_id', $cartIds)
+            ->orderBy('id')
+            ->get(['cart_id', 'codigo', 'titulo', 'nombre_servicio', 'resumen_origen'])
+            ->groupBy('cart_id');
+
+        $categories = [];
+        foreach ($itemsByCart as $cartId => $items) {
+            $details = $items->map(function ($item) {
+                $summary = json_decode((string) ($item->resumen_origen ?? ''), true);
+                if (! is_array($summary)) {
+                    $summary = [];
+                }
+
+                return [
+                    'codigo' => (string) ($item->codigo ?? ''),
+                    'descripcion' => (string) ($summary['descripcion_servicio'] ?? ''),
+                    'titulo' => (string) ($item->titulo ?? ''),
+                    'nombre_servicio' => (string) ($item->nombre_servicio ?? ''),
+                    'resumen_origen' => $summary,
+                ];
+            })->all();
+            $category = FinancialSale::category(['detalle' => $details]);
+            if ($category !== 'NORMAL') {
+                $categories[(int) $cartId] = $category;
+            }
+        }
+
+        return $categories;
+    }
+
+    private function serviceReportFinancialCategoryMapsFromRows(Collection $ventas): array
+    {
+        $ventaIds = $ventas->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->filter(fn ($id) => $id > 0)
+            ->unique()
+            ->values()
+            ->all();
+        $detailsByVenta = $ventaIds !== []
+            ? DB::table('detalle_ventas')
+                ->whereIn('venta_id', $ventaIds)
+                ->orderBy('id')
+                ->get(['venta_id', 'codigo', 'descripcion'])
+                ->groupBy('venta_id')
+            : collect();
+
+        $ventaCategories = [];
+        foreach ($detailsByVenta as $ventaId => $items) {
+            $details = $items->map(fn ($item) => [
+                'codigo' => (string) ($item->codigo ?? ''),
+                'descripcion' => (string) ($item->descripcion ?? ''),
+                'titulo' => (string) ($item->descripcion ?? ''),
+                'nombre_servicio' => (string) ($item->descripcion ?? ''),
+            ])->all();
+            $category = FinancialSale::category(['detalle' => $details]);
+            if ($category !== 'NORMAL') {
+                $ventaCategories[(int) $ventaId] = $category;
+            }
+        }
+
+        $salesWithDetails = array_fill_keys(
+            $detailsByVenta->keys()->map(fn ($id) => (string) $id)->all(),
+            true
+        );
+        $cartIdsWithoutVentaDetails = $ventas
+            ->filter(function (Venta $venta) use ($salesWithDetails): bool {
+                return in_array((string) ($venta->origen_venta_tipo ?? ''), ['facturacion_cart', 'facturacion_cart_remote'], true)
+                    && ! isset($salesWithDetails[(string) $venta->id])
+                    && is_numeric($venta->origen_venta_id ?? null);
+            })
+            ->pluck('origen_venta_id')
+            ->map(fn ($id) => (int) $id)
+            ->filter(fn ($id) => $id > 0)
+            ->unique()
+            ->values()
+            ->all();
+
+        return [
+            'venta' => $ventaCategories,
+            'cart' => $this->serviceReportFinancialCategoryMapFromCartIds($cartIdsWithoutVentaDetails),
+        ];
     }
 
     private function serviceReportDetalleMapsFromRows(Collection $ventas): array
