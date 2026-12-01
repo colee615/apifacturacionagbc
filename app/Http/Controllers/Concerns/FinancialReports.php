@@ -56,6 +56,7 @@ trait FinancialReports
                     ?? $row['departamento']
                     ?? 'Sin regional'
                 )),
+                'fecha' => trim((string) ($row['fecha'] ?? '')),
                 'numeroFactura' => trim((string) ($row['numeroFactura'] ?? $row['numero_factura'] ?? '')) ?: '-',
                 'importe' => round((float) ($row['total'] ?? 0), 2),
                 'cajera' => trim((string) data_get($row, 'usuario.nombre', '')) ?: 'Sin usuario',
