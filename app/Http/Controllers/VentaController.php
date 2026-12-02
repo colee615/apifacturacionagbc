@@ -57,6 +57,8 @@ class VentaController extends Controller
 
     private static ?bool $hasVentaContratoPdfColumns = null;
 
+    private static ?bool $hasVentaNotaFacturaColumns = null;
+
     private static ?bool $hasCartOrigenUsuarioEmailColumn = null;
 
     private static ?bool $hasCartOrigenUsuarioAliasColumn = null;
@@ -650,6 +652,67 @@ class VentaController extends Controller
             'subidoPorUserId' => $venta->contrato_pdf_subido_por_user_id,
             'subidoPorNombre' => $venta->contrato_pdf_subido_por_nombre,
             'subidoPorEmail' => $venta->contrato_pdf_subido_por_email,
+        ];
+    }
+
+    private function hasVentaNotaFacturaColumns(): bool
+    {
+        if (self::$hasVentaNotaFacturaColumns !== null) {
+            return self::$hasVentaNotaFacturaColumns;
+        }
+
+        $requiredColumns = [
+            'nota_factura_pdf_path', 'nota_factura_pdf_nombre', 'nota_factura_pdf_mime',
+            'nota_factura_pdf_size', 'nota_factura_importe', 'nota_factura_fecha',
+            'nota_factura_subido_at', 'nota_factura_subido_por_user_id',
+            'nota_factura_subido_por_nombre', 'nota_factura_subido_por_email',
+        ];
+        self::$hasVentaNotaFacturaColumns = Schema::hasTable('ventas')
+            && collect($requiredColumns)->every(fn ($column) => Schema::hasColumn('ventas', $column));
+
+        return self::$hasVentaNotaFacturaColumns;
+    }
+
+    private function notaFacturaUrl(?string $path): ?string
+    {
+        $cleanPath = trim((string) $path);
+        if ($cleanPath === '') {
+            return null;
+        }
+
+        return url(str_replace('\\', '/', ltrim($cleanPath, '/')));
+    }
+
+    private function notaFacturaPayloadForVenta(Venta $venta): ?array
+    {
+        if (! $this->hasVentaNotaFacturaColumns()) {
+            return null;
+        }
+
+        $path = trim((string) ($venta->nota_factura_pdf_path ?? ''));
+        if ($path === '') {
+            return null;
+        }
+
+        $importe = round((float) ($venta->nota_factura_importe ?? 0), 2);
+        $importeFactura = round((float) ($venta->total ?? 0), 2);
+        $diferencia = round($importe - $importeFactura, 2);
+
+        return [
+            'path' => $path,
+            'url' => $this->notaFacturaUrl($path),
+            'nombre' => $venta->nota_factura_pdf_nombre,
+            'mime' => $venta->nota_factura_pdf_mime,
+            'size' => isset($venta->nota_factura_pdf_size) ? (int) $venta->nota_factura_pdf_size : null,
+            'importe' => $importe,
+            'fecha' => $venta->nota_factura_fecha,
+            'subidoAt' => $venta->nota_factura_subido_at,
+            'subidoPorUserId' => $venta->nota_factura_subido_por_user_id,
+            'subidoPorNombre' => $venta->nota_factura_subido_por_nombre,
+            'subidoPorEmail' => $venta->nota_factura_subido_por_email,
+            'importeFactura' => $importeFactura,
+            'diferencia' => $diferencia,
+            'coincide' => abs($diferencia) <= 0.01,
         ];
     }
 
@@ -2070,11 +2133,22 @@ class VentaController extends Controller
 
     public function reporteServiciosContrato(Request $request)
     {
+        $startedAt = $this->reportStartedAt();
         $filters = $this->resolveIdentityFilters($request, $this->validateVentaReportFilters($request));
         $limite = max(1, min((int) ($filters['limite'] ?? 200), 1000));
         $includeRows = filter_var($request->query('includeRows', $request->input('includeRows', false)), FILTER_VALIDATE_BOOL);
-        $ventas = collect($this->mergedServiceReportVentaStream($filters));
-        $report = $this->buildContractCustomerReportFromVentas($ventas);
+        Log::info('ventas.reporteServiciosContrato.start', $this->reportLogContext($request, [
+            'limite' => $limite,
+            'include_rows' => $includeRows,
+            'candidate_filter' => 'contract_detail_exists',
+        ]));
+        // Keep the initial screen light: it only needs aggregates, not every
+        // invoice row. Stream records so the full history is not materialized
+        // in memory before aggregation.
+        $report = $this->buildContractCustomerReportFromVentas(
+            $this->mergedServiceReportVentaStream($filters, false, false, true, $includeRows),
+            $includeRows
+        );
         $clientes = collect($report['clientes'] ?? [])
             ->map(function (array $item) use ($includeRows) {
                 if (! $includeRows) {
@@ -2092,6 +2166,15 @@ class VentaController extends Controller
             'totalCantidad' => 0,
             'totalMonto' => 0,
         ];
+
+        Log::info('ventas.reporteServiciosContrato.ready', $this->reportLogContext($request, [
+            'elapsed_ms' => $this->reportElapsedMs($startedAt),
+            'clientes_total' => (int) ($resumen['cantidadClientes'] ?? 0),
+            'ventas_total' => (int) ($resumen['cantidadVentas'] ?? 0),
+            'clientes_returned' => $clientes->count(),
+            'include_rows' => $includeRows,
+            'peak_memory_mb' => round(memory_get_peak_usage(true) / 1048576, 1),
+        ]));
 
         return response()->json([
             'filters' => array_merge($filters, ['limite' => $limite, 'includeRows' => $includeRows]),
@@ -2118,26 +2201,40 @@ class VentaController extends Controller
             ], 422);
         }
 
-        $ventas = collect($this->mergedServiceReportVentaStream($filters));
-        $report = $this->buildContractCustomerReportFromVentas($ventas);
+        $report = $this->buildContractCustomerReportFromVentas(
+            $this->mergedServiceReportVentaStream($filters, false, false, true, true)
+        );
         $targetNit = mb_strtoupper($nit);
-        $targetRazonSocial = mb_strtoupper($razonSocial);
+        $targetRazonSocial = mb_strtoupper($this->normalizeServiceReportDescription($razonSocial));
 
-        $detalle = collect($report['clientes'] ?? [])
+        $empresa = collect($report['clientes'] ?? [])
             ->first(function ($item) use ($targetNit, $targetRazonSocial) {
                 $itemNit = mb_strtoupper(trim((string) ($item['nit'] ?? '')));
-                $itemRazonSocial = mb_strtoupper(trim((string) ($item['razonSocial'] ?? '')));
+                $itemRazonSocial = mb_strtoupper($this->normalizeServiceReportDescription((string) ($item['razonSocial'] ?? '')));
 
-                if ($targetNit !== '' && $itemNit !== $targetNit) {
-                    return false;
+                if ($targetRazonSocial !== '') {
+                    return $itemRazonSocial === $targetRazonSocial;
                 }
 
-                if ($targetRazonSocial !== '' && $itemRazonSocial !== $targetRazonSocial) {
-                    return false;
-                }
-
-                return true;
+                $itemNits = array_map('mb_strtoupper', (array) ($item['nits'] ?? [$itemNit]));
+                return $targetNit !== '' && in_array($targetNit, $itemNits, true);
             });
+
+        $detalle = $empresa;
+        if ($empresa && $targetNit !== '' && $targetNit !== 'VARIOS') {
+            $subgrupo = collect($empresa['subgrupos'] ?? [])->first(function ($item) use ($targetNit) {
+                return mb_strtoupper(trim((string) ($item['nit'] ?? ''))) === $targetNit;
+            });
+
+            $detalle = $subgrupo
+                ? array_merge($empresa, $subgrupo, [
+                    'razonSocial' => $empresa['razonSocial'],
+                    'nits' => $subgrupo['nit'] === 'SIN NIT' ? [] : [$subgrupo['nit']],
+                    'subgrupos' => [$subgrupo],
+                    'rows' => $subgrupo['rows'] ?? [],
+                ])
+                : null;
+        }
 
         if (! $detalle) {
             return response()->json([
@@ -3011,9 +3108,10 @@ class VentaController extends Controller
             ->all();
     }
 
-    private function buildContractCustomerReportFromVentas(Collection $ventas): array
+    private function buildContractCustomerReportFromVentas(iterable $ventas, bool $includeRows = true): array
     {
         $grouped = [];
+        $cantidadVentas = 0;
         $ventaKeys = [];
 
         foreach ($ventas as $venta) {
@@ -3034,6 +3132,7 @@ class VentaController extends Controller
                 : $detalleOriginal;
             $razonSocial = trim((string) ($venta['razonSocial'] ?? data_get($venta, 'cliente.razonSocial', '')));
             $nit = trim((string) ($venta['documentoIdentidad'] ?? data_get($venta, 'cliente.documentoIdentidad', '')));
+            $gruposVentaContados = [];
 
             foreach ($detalle as $item) {
                 $item = is_array($item) ? $item : (array) $item;
@@ -3051,12 +3150,31 @@ class VentaController extends Controller
                 $totalLinea = (float) ($item['total_linea'] ?? ($cantidad * $precio));
                 $nitKey = $nit !== '' ? $nit : 'SIN-NIT';
                 $razonSocialKey = $razonSocial !== '' ? $razonSocial : 'SIN RAZON SOCIAL';
-                $groupKey = mb_strtoupper($nitKey.'|'.$razonSocialKey);
+                $razonSocialNormalizada = mb_strtoupper($this->normalizeServiceReportDescription($razonSocialKey));
+                $groupKey = $razonSocialNormalizada !== '' && $razonSocialNormalizada !== 'SIN RAZON SOCIAL'
+                    ? 'RAZON|'.$razonSocialNormalizada
+                    : 'NIT|'.mb_strtoupper($nitKey);
 
                 if (! isset($grouped[$groupKey])) {
                     $grouped[$groupKey] = [
-                        'nit' => $nitKey,
+                        'nits' => [],
+                        'subgrupos' => [],
                         'razonSocial' => $razonSocialKey,
+                        'cantidadVentas' => 0,
+                        'cantidadDetalles' => 0,
+                        'totalCantidad' => 0.0,
+                        'totalMonto' => 0.0,
+                        'totalMontoDetalle' => 0.0,
+                        'totalMontoAjusteCabeceraDetalle' => 0.0,
+                        'ultimaFecha' => '',
+                        'servicios' => [],
+                    ];
+                }
+                $subgrupoKey = $nitKey;
+                if (! isset($grouped[$groupKey]['subgrupos'][$subgrupoKey])) {
+                    $grouped[$groupKey]['subgrupos'][$subgrupoKey] = [
+                        'nitKey' => $nitKey,
+                        'cantidadVentas' => 0,
                         'cantidadDetalles' => 0,
                         'totalCantidad' => 0.0,
                         'totalMonto' => 0.0,
@@ -3065,8 +3183,10 @@ class VentaController extends Controller
                         'ultimaFecha' => '',
                         'servicios' => [],
                         'rows' => [],
-                        'ventaIds' => [],
                     ];
+                }
+                if ($nitKey !== 'SIN-NIT') {
+                    $grouped[$groupKey]['nits'][$nitKey] = true;
                 }
 
                 $servicio = $esAjusteConciliacion ? 'Contratos' : $this->serviceGroupLabel($descripcion);
@@ -3074,45 +3194,93 @@ class VentaController extends Controller
 
                 if ($esAjusteConciliacion) {
                     $grouped[$groupKey]['totalMontoAjusteCabeceraDetalle'] += $totalLinea;
+                    $grouped[$groupKey]['subgrupos'][$subgrupoKey]['totalMontoAjusteCabeceraDetalle'] += $totalLinea;
                 } else {
                     $grouped[$groupKey]['cantidadDetalles'] += 1;
                     $grouped[$groupKey]['totalCantidad'] += $cantidad;
                     $grouped[$groupKey]['totalMontoDetalle'] += $totalLinea;
+                    $grouped[$groupKey]['subgrupos'][$subgrupoKey]['cantidadDetalles'] += 1;
+                    $grouped[$groupKey]['subgrupos'][$subgrupoKey]['totalCantidad'] += $cantidad;
+                    $grouped[$groupKey]['subgrupos'][$subgrupoKey]['totalMontoDetalle'] += $totalLinea;
                 }
                 $grouped[$groupKey]['totalMonto'] += $totalLinea;
-                $grouped[$groupKey]['ventaIds'][$ventaKey] = true;
+                $grouped[$groupKey]['subgrupos'][$subgrupoKey]['totalMonto'] += $totalLinea;
+                $ventaSubgrupoKey = $groupKey.'|'.$subgrupoKey;
+                if (! isset($gruposVentaContados[$ventaSubgrupoKey])) {
+                    $grouped[$groupKey]['cantidadVentas']++;
+                    $grouped[$groupKey]['subgrupos'][$subgrupoKey]['cantidadVentas']++;
+                    $gruposVentaContados[$ventaSubgrupoKey] = true;
+                }
+                if (! isset($ventaKeys[$ventaKey])) {
+                    $cantidadVentas++;
+                    $ventaKeys[$ventaKey] = true;
+                }
 
                 if ($servicio !== '' && ! in_array($servicio, $grouped[$groupKey]['servicios'], true)) {
                     $grouped[$groupKey]['servicios'][] = $servicio;
+                }
+                if ($servicio !== '' && ! in_array($servicio, $grouped[$groupKey]['subgrupos'][$subgrupoKey]['servicios'], true)) {
+                    $grouped[$groupKey]['subgrupos'][$subgrupoKey]['servicios'][] = $servicio;
                 }
 
                 if ($fecha !== '' && ($grouped[$groupKey]['ultimaFecha'] === '' || $fecha > $grouped[$groupKey]['ultimaFecha'])) {
                     $grouped[$groupKey]['ultimaFecha'] = $fecha;
                 }
+                if ($fecha !== '' && ($grouped[$groupKey]['subgrupos'][$subgrupoKey]['ultimaFecha'] === '' || $fecha > $grouped[$groupKey]['subgrupos'][$subgrupoKey]['ultimaFecha'])) {
+                    $grouped[$groupKey]['subgrupos'][$subgrupoKey]['ultimaFecha'] = $fecha;
+                }
 
-                $grouped[$groupKey]['rows'][] = [
-                    'numeroFactura' => $venta['numeroFactura'] ?? null,
-                    'nit' => $nitKey,
-                    'razonSocial' => $razonSocialKey,
-                    'servicio' => $servicio,
-                    'descripcion' => $descripcion,
-                    'codigoOrden' => $venta['codigoOrden'] ?? '',
-                    'codigoSeguimiento' => $venta['codigoSeguimiento'] ?? '',
-                    'fecha' => $fecha,
-                    'tipoLinea' => $esAjusteConciliacion ? 'conciliacion' : ($item['tipoLinea'] ?? 'servicio'),
-                    'totalLinea' => round($totalLinea, 2),
-                ];
-
-                $ventaKeys[$ventaKey] = true;
+                if ($includeRows) {
+                    $grouped[$groupKey]['subgrupos'][$subgrupoKey]['rows'][] = [
+                        'ventaId' => (int) ($venta['id'] ?? 0),
+                        'numeroFactura' => $venta['numeroFactura'] ?? null,
+                        'totalFactura' => round((float) ($venta['total'] ?? $totalLinea), 2),
+                        'notaFactura' => $venta['notaFactura'] ?? null,
+                        'nit' => $nitKey,
+                        'razonSocial' => $razonSocialKey,
+                        'servicio' => $servicio,
+                        'descripcion' => $descripcion,
+                        'codigoOrden' => $venta['codigoOrden'] ?? '',
+                        'codigoSeguimiento' => $venta['codigoSeguimiento'] ?? '',
+                        'fecha' => $fecha,
+                        'tipoLinea' => $esAjusteConciliacion ? 'conciliacion' : ($item['tipoLinea'] ?? 'servicio'),
+                        'totalLinea' => round($totalLinea, 2),
+                    ];
+                }
             }
         }
 
         $clientes = collect(array_values($grouped))
             ->map(function (array $group) {
+                $nits = array_values(array_keys($group['nits']));
+                $subgrupos = collect(array_values($group['subgrupos']))
+                    ->map(function (array $subgrupo) {
+                        return [
+                            'nit' => $subgrupo['nitKey'] === 'SIN-NIT' ? 'SIN NIT' : $subgrupo['nitKey'],
+                            'cantidadVentas' => (int) $subgrupo['cantidadVentas'],
+                            'cantidadDetalles' => (int) $subgrupo['cantidadDetalles'],
+                            'totalCantidad' => round((float) $subgrupo['totalCantidad'], 2),
+                            'totalMonto' => round((float) $subgrupo['totalMonto'], 2),
+                            'totalMontoDetalle' => round((float) $subgrupo['totalMontoDetalle'], 2),
+                            'totalMontoAjusteCabeceraDetalle' => round((float) $subgrupo['totalMontoAjusteCabeceraDetalle'], 2),
+                            'ultimaFecha' => $subgrupo['ultimaFecha'],
+                            'servicios' => array_values($subgrupo['servicios']),
+                            'servicioMuestra' => implode(' | ', array_slice($subgrupo['servicios'], 0, 3)),
+                            'rows' => $includeRows ? array_values($subgrupo['rows']) : [],
+                        ];
+                    })
+                    ->sortByDesc('totalMonto')
+                    ->values();
+                $rows = $includeRows
+                    ? $subgrupos->flatMap(fn (array $subgrupo) => $subgrupo['rows'])->values()->all()
+                    : [];
+
                 return [
-                    'nit' => $group['nit'],
+                    'nit' => count($nits) === 0 ? 'SIN NIT' : (count($nits) === 1 ? $nits[0] : 'VARIOS'),
+                    'nits' => $nits,
+                    'subgrupos' => $subgrupos->all(),
                     'razonSocial' => $group['razonSocial'],
-                    'cantidadVentas' => count($group['ventaIds']),
+                    'cantidadVentas' => (int) $group['cantidadVentas'],
                     'cantidadDetalles' => (int) $group['cantidadDetalles'],
                     'totalCantidad' => round((float) $group['totalCantidad'], 2),
                     'totalMonto' => round((float) $group['totalMonto'], 2),
@@ -3121,7 +3289,7 @@ class VentaController extends Controller
                     'ultimaFecha' => $group['ultimaFecha'],
                     'servicios' => array_values($group['servicios']),
                     'servicioMuestra' => implode(' | ', array_slice($group['servicios'], 0, 3)),
-                    'rows' => array_values($group['rows']),
+                    'rows' => $rows,
                 ];
             })
             ->sortByDesc('totalMonto')
@@ -3131,7 +3299,7 @@ class VentaController extends Controller
         return [
             'resumen' => [
                 'cantidadClientes' => count($clientes),
-                'cantidadVentas' => count($ventaKeys),
+                'cantidadVentas' => $cantidadVentas,
                 'cantidadDetalles' => (int) collect($clientes)->sum('cantidadDetalles'),
                 'totalCantidad' => round((float) collect($clientes)->sum('totalCantidad'), 2),
                 'totalMonto' => round((float) collect($clientes)->sum('totalMonto'), 2),
@@ -6357,6 +6525,91 @@ class VentaController extends Controller
             'ok' => true,
             'message' => 'PDF de contrato cargado correctamente.',
             'contratoPdf' => $this->contratoPdfPayloadForVenta($venta),
+        ]);
+    }
+
+    public function uploadNotaFactura(Request $request, Venta $venta)
+    {
+        if (! $this->hasVentaNotaFacturaColumns()) {
+            return response()->json([
+                'ok' => false,
+                'message' => 'La base de datos aun no tiene habilitada la carga de notas por factura. Aplica la migracion pendiente.',
+            ], 409);
+        }
+
+        $filters = $this->requestIdentityFilters($request);
+        $venta = $this->applyVentaFilters(
+            Venta::query()->whereKey($venta->id),
+            $filters
+        )->firstOrFail();
+
+        if (! $this->isContractVenta($venta)) {
+            return response()->json([
+                'ok' => false,
+                'message' => 'Solo las facturas de servicios contrato permiten adjuntar una nota de pago.',
+            ], 422);
+        }
+
+        $validated = $request->validate([
+            'archivo' => ['required', 'file', 'max:20480', 'mimes:pdf'],
+            'importe' => ['required', 'numeric', 'min:0'],
+            'fechaNota' => ['required', 'date_format:Y-m-d'],
+        ]);
+
+        $file = $validated['archivo'];
+        $folderRelative = 'uploads/ventas/notas/'.now()->format('Y/m');
+        $folder = public_path($folderRelative);
+        if (! is_dir($folder)) {
+            mkdir($folder, 0755, true);
+        }
+
+        $originalName = $file->getClientOriginalName();
+        $originalMime = $file->getClientMimeType() ?: 'application/pdf';
+        $originalSize = (int) ($file->getSize() ?: 0);
+        $filename = 'nota-factura-'.$venta->id.'-'.now()->format('Ymd-His').'-'.Str::random(8).'.pdf';
+        $file->move($folder, $filename);
+        $storedPath = $folder.DIRECTORY_SEPARATOR.$filename;
+        $storedSize = is_file($storedPath) ? (int) filesize($storedPath) : $originalSize;
+
+        $previousPath = trim((string) ($venta->nota_factura_pdf_path ?? ''));
+        $currentUser = Auth::guard('api')->user() ?? $request->user();
+
+        try {
+            $venta->forceFill([
+                'nota_factura_pdf_path' => $folderRelative.'/'.$filename,
+                'nota_factura_pdf_nombre' => $originalName,
+                'nota_factura_pdf_mime' => $originalMime,
+                'nota_factura_pdf_size' => $storedSize,
+                'nota_factura_importe' => round((float) $validated['importe'], 2),
+                'nota_factura_fecha' => $validated['fechaNota'],
+                'nota_factura_subido_at' => now(),
+                'nota_factura_subido_por_user_id' => $currentUser->id ?? null,
+                'nota_factura_subido_por_nombre' => trim((string) data_get($currentUser, 'nombre', data_get($currentUser, 'name', data_get($currentUser, 'email', '')))) ?: null,
+                'nota_factura_subido_por_email' => trim((string) ($currentUser->email ?? '')) ?: null,
+            ])->save();
+        } catch (\Throwable $exception) {
+            if (is_file($storedPath)) {
+                @unlink($storedPath);
+            }
+            throw $exception;
+        }
+
+        if ($previousPath !== '') {
+            $previousFullPath = public_path($previousPath);
+            if (is_file($previousFullPath)) {
+                @unlink($previousFullPath);
+            }
+        }
+
+        $venta->refresh();
+        $notaFactura = $this->notaFacturaPayloadForVenta($venta);
+
+        return response()->json([
+            'ok' => true,
+            'message' => $notaFactura['coincide']
+                ? 'Nota cargada. El importe coincide con el total de la factura.'
+                : 'Nota cargada, pero el importe no coincide con el total de la factura. Revisa la diferencia.',
+            'notaFactura' => $notaFactura,
         ]);
     }
 

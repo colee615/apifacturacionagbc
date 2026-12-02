@@ -19,14 +19,26 @@ trait StreamsServiceReports
      * has no fiscal sale visible in the current filters; linked fiscal sales
      * are emitted individually so reissues and annulments remain auditable.
      */
-    private function mergedServiceReportVentaStream(array $filters, bool $includeAnnulled = false, bool $financialOnly = false): \Generator
+    private function mergedServiceReportVentaStream(
+        array $filters,
+        bool $includeAnnulled = false,
+        bool $financialOnly = false,
+        bool $contractsOnly = false,
+        bool $includeContractNotes = false
+    ): \Generator
     {
         $batchSize = 3000;
         $cartQuery = Schema::hasTable('facturacion_carts')
             ? $this->buildFacturacionCartReportQuery($filters)
             : null;
+        if ($contractsOnly && $cartQuery) {
+            $this->applyServiceContractCartCandidateFilter($cartQuery);
+        }
 
         $ventasQuery = $this->applyVentaFilters(Venta::query(), $filters);
+        if ($contractsOnly) {
+            $this->applyServiceContractVentaCandidateFilter($ventasQuery);
+        }
         if (!$includeAnnulled) {
             $ventasQuery->whereRaw("upper(coalesce(estado_sufe, '')) in ('PROCESADA', 'REGISTRADA_OFICIAL', 'ANULACION_SOLICITADA', 'ANULACION_OBSERVADA')");
         }
@@ -96,6 +108,16 @@ trait StreamsServiceReports
             Schema::hasColumn('ventas', 'es_cuenta_por_cobrar') ? 'es_cuenta_por_cobrar' : null,
             Schema::hasColumn('ventas', 'empresa_nombre') ? 'empresa_nombre' : null,
             Schema::hasColumn('ventas', 'empresa_sigla') ? 'empresa_sigla' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_path') ? 'nota_factura_pdf_path' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_nombre') ? 'nota_factura_pdf_nombre' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_mime') ? 'nota_factura_pdf_mime' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_size') ? 'nota_factura_pdf_size' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_importe') ? 'nota_factura_importe' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_fecha') ? 'nota_factura_fecha' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_subido_at') ? 'nota_factura_subido_at' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_subido_por_user_id') ? 'nota_factura_subido_por_user_id' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_subido_por_nombre') ? 'nota_factura_subido_por_nombre' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_subido_por_email') ? 'nota_factura_subido_por_email' : null,
         ]));
 
         $useDateCursor = ! empty($filters['fechaInicio']) || ! empty($filters['fechaFin']);
@@ -129,10 +151,112 @@ trait StreamsServiceReports
             $lastVentaCreatedAt = $useDateCursor && $lastVenta->created_at
                 ? $lastVenta->created_at->format('Y-m-d H:i:s.u')
                 : null;
-            foreach ($this->mapServiceReportVentaChunk($ventaRows, $includeAnnulled, $financialOnly) as $payload) {
+            foreach ($this->mapServiceReportVentaChunk($ventaRows, $includeAnnulled, $financialOnly, $includeContractNotes) as $payload) {
                 yield $payload;
             }
             unset($ventaRows);
+        }
+    }
+
+    /**
+     * Contract reports only need records whose detail can contain a contract
+     * service. This is intentionally a broad SQL candidate filter; the exact
+     * description check remains in buildContractCustomerReportFromVentas().
+     */
+    private function applyServiceContractCartCandidateFilter($query): void
+    {
+        if (! Schema::hasTable('facturacion_cart_items')
+            || ! Schema::hasColumn('facturacion_cart_items', 'cart_id')) {
+            $query->whereRaw('1 = 0');
+
+            return;
+        }
+
+        $query->whereExists(function ($items): void {
+            $items->selectRaw('1')
+                ->from('facturacion_cart_items as contract_item')
+                ->whereColumn('contract_item.cart_id', 'facturacion_carts.id')
+                ->where(function ($labels): void {
+                    $this->addContractCandidateLabelConditions($labels, 'contract_item');
+                });
+        });
+    }
+
+    private function applyServiceContractVentaCandidateFilter($query): void
+    {
+        $hasSaleDetails = Schema::hasTable('detalle_ventas')
+            && Schema::hasColumn('detalle_ventas', 'venta_id')
+            && Schema::hasColumn('detalle_ventas', 'descripcion');
+        $hasCartItems = Schema::hasTable('facturacion_cart_items')
+            && Schema::hasColumn('facturacion_cart_items', 'cart_id');
+
+        $query->where(function ($candidates) use ($hasSaleDetails, $hasCartItems): void {
+            if ($hasSaleDetails) {
+                $candidates->whereExists(function ($details): void {
+                    $details->selectRaw('1')
+                        ->from('detalle_ventas as contract_detail')
+                        ->whereColumn('contract_detail.venta_id', 'ventas.id')
+                        ->whereRaw("lower(coalesce(contract_detail.descripcion, '')) like ?", ['%contrat%']);
+                });
+            }
+
+            if ($hasCartItems) {
+                $fallback = function ($saleWithoutDetails) use ($hasSaleDetails): void {
+                    $saleWithoutDetails->whereIn('ventas.origen_venta_tipo', ['facturacion_cart', 'facturacion_cart_remote']);
+
+                    if ($hasSaleDetails) {
+                        $saleWithoutDetails->whereNotExists(function ($details): void {
+                            $details->selectRaw('1')
+                                ->from('detalle_ventas as existing_detail')
+                                ->whereColumn('existing_detail.venta_id', 'ventas.id');
+                        });
+                    }
+
+                    $saleWithoutDetails->whereExists(function ($items): void {
+                        $items->selectRaw('1')
+                            ->from('facturacion_cart_items as contract_item')
+                            ->whereRaw('cast(contract_item.cart_id as varchar) = cast(ventas.origen_venta_id as varchar)')
+                            ->where(function ($labels): void {
+                                $this->addContractCandidateLabelConditions($labels, 'contract_item');
+                            });
+                    });
+                };
+
+                if ($hasSaleDetails) {
+                    $candidates->orWhere($fallback);
+                } else {
+                    $fallback($candidates);
+                }
+            }
+
+            if (! $hasSaleDetails && ! $hasCartItems) {
+                $candidates->whereRaw('1 = 0');
+            }
+        });
+    }
+
+    private function addContractCandidateLabelConditions($query, string $alias): void
+    {
+        $grammar = DB::connection()->getQueryGrammar();
+        $hasCandidateColumns = false;
+        foreach (['titulo', 'nombre_servicio'] as $column) {
+            if (! Schema::hasColumn('facturacion_cart_items', $column)) {
+                continue;
+            }
+
+            $wrapped = $grammar->wrap($alias.'.'.$column);
+            $query->orWhereRaw("lower(coalesce({$wrapped}, '')) like ?", ['%contrat%']);
+            $hasCandidateColumns = true;
+        }
+
+        if (Schema::hasColumn('facturacion_cart_items', 'resumen_origen')) {
+            $wrapped = $grammar->wrap($alias.'.resumen_origen->descripcion_servicio');
+            $query->orWhereRaw("lower(coalesce({$wrapped}, '')) like ?", ['%contrat%']);
+            $hasCandidateColumns = true;
+        }
+
+        if (! $hasCandidateColumns) {
+            $query->whereRaw('1 = 0');
         }
     }
 
@@ -199,7 +323,7 @@ trait StreamsServiceReports
         return $financialOnly ? $payloads : $this->attachServiceReportRegional($payloads);
     }
 
-    private function mapServiceReportVentaChunk(Collection $ventas, bool $includeAnnulled, bool $financialOnly = false): Collection
+    private function mapServiceReportVentaChunk(Collection $ventas, bool $includeAnnulled, bool $financialOnly = false, bool $includeNotaFactura = false): Collection
     {
         // Keep financial summaries light, but retain the service category so
         // contract and ECA invoices are not counted as ordinary sales.
@@ -228,7 +352,7 @@ trait StreamsServiceReports
         }
         $bridgeCartMetaMap = $this->bridgeCartMetaMapFromVentasRows($ventas, true);
 
-        $payloads = $ventas->map(function (Venta $venta) use ($detalleMaps, $itemsCountMaps, $notificationsMap, $numeroFacturaMap, $numeroFacturaBridgeMap, $bridgeCartMetaMap, $financialCategoryMaps, $includeAnnulled, $financialOnly) {
+        $payloads = $ventas->map(function (Venta $venta) use ($detalleMaps, $itemsCountMaps, $notificationsMap, $numeroFacturaMap, $numeroFacturaBridgeMap, $bridgeCartMetaMap, $financialCategoryMaps, $includeAnnulled, $financialOnly, $includeNotaFactura) {
             $ventaId = (int) $venta->id;
             $cartId = (int) ($venta->origen_venta_id ?? 0);
             $bridgeCart = in_array($venta->origen_venta_tipo, ['facturacion_cart', 'facturacion_cart_remote'], true)
@@ -284,6 +408,7 @@ trait StreamsServiceReports
                 'total' => (float) $venta->total,
                 'cuf' => $venta->cuf,
                 'metodoPago' => (int) ($venta->metodoPago ?? 0),
+                'notaFactura' => $includeNotaFactura ? $this->notaFacturaPayloadForVenta($venta) : null,
                 'canal_operativo' => $venta->canal_operativo ?? 'normal',
                 'es_cuenta_por_cobrar' => (bool) ($venta->es_cuenta_por_cobrar ?? false),
                 'empresa_nombre' => (string) ($venta->empresa_nombre ?? ''),
