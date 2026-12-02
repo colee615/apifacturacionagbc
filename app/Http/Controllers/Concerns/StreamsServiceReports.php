@@ -108,6 +108,8 @@ trait StreamsServiceReports
             Schema::hasColumn('ventas', 'es_cuenta_por_cobrar') ? 'es_cuenta_por_cobrar' : null,
             Schema::hasColumn('ventas', 'empresa_nombre') ? 'empresa_nombre' : null,
             Schema::hasColumn('ventas', 'empresa_sigla') ? 'empresa_sigla' : null,
+            Schema::hasColumn('ventas', 'empresa_codigo_cliente') ? 'empresa_codigo_cliente' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_numero') ? 'nota_factura_numero' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_path') ? 'nota_factura_pdf_path' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_nombre') ? 'nota_factura_pdf_nombre' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_mime') ? 'nota_factura_pdf_mime' : null,
@@ -118,6 +120,17 @@ trait StreamsServiceReports
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_subido_por_user_id') ? 'nota_factura_subido_por_user_id' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_subido_por_nombre') ? 'nota_factura_subido_por_nombre' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_subido_por_email') ? 'nota_factura_subido_por_email' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'multa_documento_path') ? 'multa_documento_path' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'multa_documento_nombre') ? 'multa_documento_nombre' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'multa_documento_mime') ? 'multa_documento_mime' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'multa_documento_size') ? 'multa_documento_size' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'multa_numero') ? 'multa_numero' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'multa_importe') ? 'multa_importe' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'multa_fecha') ? 'multa_fecha' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'multa_subido_at') ? 'multa_subido_at' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'multa_subido_por_user_id') ? 'multa_subido_por_user_id' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'multa_subido_por_nombre') ? 'multa_subido_por_nombre' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'multa_subido_por_email') ? 'multa_subido_por_email' : null,
         ]));
 
         $useDateCursor = ! empty($filters['fechaInicio']) || ! empty($filters['fechaFin']);
@@ -409,10 +422,12 @@ trait StreamsServiceReports
                 'cuf' => $venta->cuf,
                 'metodoPago' => (int) ($venta->metodoPago ?? 0),
                 'notaFactura' => $includeNotaFactura ? $this->notaFacturaPayloadForVenta($venta) : null,
+                'multaFactura' => $includeNotaFactura ? $this->multaFacturaPayloadForVenta($venta) : null,
                 'canal_operativo' => $venta->canal_operativo ?? 'normal',
                 'es_cuenta_por_cobrar' => (bool) ($venta->es_cuenta_por_cobrar ?? false),
                 'empresa_nombre' => (string) ($venta->empresa_nombre ?? ''),
                 'empresa_sigla' => (string) ($venta->empresa_sigla ?? ''),
+                'empresaCodigoCliente' => (string) ($venta->empresa_codigo_cliente ?? ''),
                 'status' => $status,
             ];
 
@@ -464,7 +479,7 @@ trait StreamsServiceReports
             'qr_cancelacion_motivo', 'qr_cancelacion_origen', 'qr_cancelacion_transaction_id',
             'qr_cancelacion_mensaje', 'mensaje_emision', 'incidencia_revisada_at',
             'incidencia_revisada_por', 'incidencia_revision_nota', 'modalidad_facturacion',
-            'canal_operativo', 'es_cuenta_por_cobrar', 'empresa_nombre', 'empresa_sigla',
+            'canal_operativo', 'es_cuenta_por_cobrar', 'empresa_nombre', 'empresa_sigla', 'empresa_codigo_cliente',
         ];
         $available = array_flip(Schema::getColumnListing('facturacion_carts'));
         return self::$serviceReportCartColumnCache = array_values(array_filter(

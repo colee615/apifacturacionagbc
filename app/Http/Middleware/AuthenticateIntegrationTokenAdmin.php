@@ -23,10 +23,10 @@ class AuthenticateIntegrationTokenAdmin
         $response = $this->jwtAuthenticate->handle($request, function ($request) use ($next) {
             $user = auth('api')->user() ?? auth()->user();
 
-            if (!$user || !method_exists($user, 'hasPermission') || !$user->hasPermission('rbac.manage')) {
+            if (!$user || !method_exists($user, 'hasPermission') || !$user->hasPermission('integration.tokens.manage')) {
                 return response()->json([
                     'error' => 'No autorizado',
-                    'required_permission' => ['rbac.manage'],
+                    'required_permission' => ['integration.tokens.manage'],
                 ], 403);
             }
 

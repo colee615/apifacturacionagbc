@@ -59,6 +59,8 @@ class VentaController extends Controller
 
     private static ?bool $hasVentaNotaFacturaColumns = null;
 
+    private static ?bool $hasVentaMultaColumns = null;
+
     private static ?bool $hasCartOrigenUsuarioEmailColumn = null;
 
     private static ?bool $hasCartOrigenUsuarioAliasColumn = null;
@@ -662,7 +664,7 @@ class VentaController extends Controller
         }
 
         $requiredColumns = [
-            'nota_factura_pdf_path', 'nota_factura_pdf_nombre', 'nota_factura_pdf_mime',
+            'nota_factura_numero', 'nota_factura_pdf_path', 'nota_factura_pdf_nombre', 'nota_factura_pdf_mime',
             'nota_factura_pdf_size', 'nota_factura_importe', 'nota_factura_fecha',
             'nota_factura_subido_at', 'nota_factura_subido_por_user_id',
             'nota_factura_subido_por_nombre', 'nota_factura_subido_por_email',
@@ -699,6 +701,7 @@ class VentaController extends Controller
         $diferencia = round($importe - $importeFactura, 2);
 
         return [
+            'numero' => $venta->nota_factura_numero,
             'path' => $path,
             'url' => $this->notaFacturaUrl($path),
             'nombre' => $venta->nota_factura_pdf_nombre,
@@ -713,6 +716,51 @@ class VentaController extends Controller
             'importeFactura' => $importeFactura,
             'diferencia' => $diferencia,
             'coincide' => abs($diferencia) <= 0.01,
+        ];
+    }
+
+    private function hasVentaMultaColumns(): bool
+    {
+        if (self::$hasVentaMultaColumns !== null) {
+            return self::$hasVentaMultaColumns;
+        }
+
+        $requiredColumns = [
+            'multa_documento_path', 'multa_documento_nombre', 'multa_documento_mime',
+            'multa_documento_size', 'multa_numero', 'multa_importe', 'multa_fecha',
+            'multa_subido_at', 'multa_subido_por_user_id', 'multa_subido_por_nombre',
+            'multa_subido_por_email',
+        ];
+        self::$hasVentaMultaColumns = Schema::hasTable('ventas')
+            && collect($requiredColumns)->every(fn ($column) => Schema::hasColumn('ventas', $column));
+
+        return self::$hasVentaMultaColumns;
+    }
+
+    private function multaFacturaPayloadForVenta(Venta $venta): ?array
+    {
+        if (! $this->hasVentaMultaColumns()) {
+            return null;
+        }
+
+        $path = trim((string) ($venta->multa_documento_path ?? ''));
+        if ($path === '') {
+            return null;
+        }
+
+        return [
+            'numero' => $venta->multa_numero,
+            'path' => $path,
+            'url' => $this->notaFacturaUrl($path),
+            'nombre' => $venta->multa_documento_nombre,
+            'mime' => $venta->multa_documento_mime,
+            'size' => isset($venta->multa_documento_size) ? (int) $venta->multa_documento_size : null,
+            'importe' => isset($venta->multa_importe) ? round((float) $venta->multa_importe, 2) : null,
+            'fecha' => $venta->multa_fecha,
+            'subidoAt' => $venta->multa_subido_at,
+            'subidoPorUserId' => $venta->multa_subido_por_user_id,
+            'subidoPorNombre' => $venta->multa_subido_por_nombre,
+            'subidoPorEmail' => $venta->multa_subido_por_email,
         ];
     }
 
@@ -2194,6 +2242,8 @@ class VentaController extends Controller
         $filters = $this->resolveIdentityFilters($request, $this->validateVentaReportFilters($request));
         $nit = trim((string) ($request->query('nit', $request->input('nit', ''))));
         $razonSocial = trim((string) ($request->query('razonSocial', $request->input('razonSocial', ''))));
+        $unidadParam = $request->query('empresaCodigoCliente', $request->input('empresaCodigoCliente'));
+        $filtrarUnidad = $request->query->has('empresaCodigoCliente') || $request->request->has('empresaCodigoCliente');
 
         if ($nit === '' && $razonSocial === '') {
             return response()->json([
@@ -2222,18 +2272,44 @@ class VentaController extends Controller
 
         $detalle = $empresa;
         if ($empresa && $targetNit !== '' && $targetNit !== 'VARIOS') {
-            $subgrupo = collect($empresa['subgrupos'] ?? [])->first(function ($item) use ($targetNit) {
-                return mb_strtoupper(trim((string) ($item['nit'] ?? ''))) === $targetNit;
-            });
+            $subgrupos = collect($empresa['subgrupos'] ?? [])->filter(function ($item) use ($targetNit, $filtrarUnidad, $unidadParam) {
+                if (mb_strtoupper(trim((string) ($item['nit'] ?? ''))) !== $targetNit) {
+                    return false;
+                }
 
-            $detalle = $subgrupo
-                ? array_merge($empresa, $subgrupo, [
+                if (! $filtrarUnidad) {
+                    return true;
+                }
+
+                $itemUnidad = mb_strtoupper(trim((string) ($item['empresaCodigoCliente'] ?? '')));
+                $targetUnidad = mb_strtoupper(trim((string) $unidadParam));
+                return $targetUnidad === '__SIN_UNIDAD__' ? $itemUnidad === '' : $itemUnidad === $targetUnidad;
+            })->values();
+
+            if ($subgrupos->isEmpty()) {
+                $detalle = null;
+            } elseif ($subgrupos->count() === 1) {
+                $subgrupo = $subgrupos->first();
+                $detalle = array_merge($empresa, $subgrupo, [
                     'razonSocial' => $empresa['razonSocial'],
                     'nits' => $subgrupo['nit'] === 'SIN NIT' ? [] : [$subgrupo['nit']],
                     'subgrupos' => [$subgrupo],
                     'rows' => $subgrupo['rows'] ?? [],
-                ])
-                : null;
+                ]);
+            } else {
+                $detalle = array_merge($empresa, [
+                    'nit' => $targetNit,
+                    'nits' => $targetNit === 'SIN NIT' ? [] : [$targetNit],
+                    'subgrupos' => $subgrupos->all(),
+                    'rows' => $subgrupos->flatMap(fn ($subgrupo) => $subgrupo['rows'] ?? [])->values()->all(),
+                    'cantidadVentas' => (int) $subgrupos->sum('cantidadVentas'),
+                    'cantidadDetalles' => (int) $subgrupos->sum('cantidadDetalles'),
+                    'totalCantidad' => round((float) $subgrupos->sum('totalCantidad'), 2),
+                    'totalMonto' => round((float) $subgrupos->sum('totalMonto'), 2),
+                    'totalMontoDetalle' => round((float) $subgrupos->sum('totalMontoDetalle'), 2),
+                    'totalMontoAjusteCabeceraDetalle' => round((float) $subgrupos->sum('totalMontoAjusteCabeceraDetalle'), 2),
+                ]);
+            }
         }
 
         if (! $detalle) {
@@ -3149,6 +3225,8 @@ class VentaController extends Controller
                 $precio = (float) ($item['precio'] ?? ($item['monto_base'] ?? 0));
                 $totalLinea = (float) ($item['total_linea'] ?? ($cantidad * $precio));
                 $nitKey = $nit !== '' ? $nit : 'SIN-NIT';
+                $empresaCodigoCliente = trim((string) ($venta['empresaCodigoCliente'] ?? $venta['empresa_codigo_cliente'] ?? ''));
+                $unidadKey = $empresaCodigoCliente !== '' ? mb_strtoupper($empresaCodigoCliente) : 'SIN-UNIDAD';
                 $razonSocialKey = $razonSocial !== '' ? $razonSocial : 'SIN RAZON SOCIAL';
                 $razonSocialNormalizada = mb_strtoupper($this->normalizeServiceReportDescription($razonSocialKey));
                 $groupKey = $razonSocialNormalizada !== '' && $razonSocialNormalizada !== 'SIN RAZON SOCIAL'
@@ -3170,10 +3248,11 @@ class VentaController extends Controller
                         'servicios' => [],
                     ];
                 }
-                $subgrupoKey = $nitKey;
+                $subgrupoKey = mb_strtoupper($nitKey).'|UNIDAD|'.$unidadKey;
                 if (! isset($grouped[$groupKey]['subgrupos'][$subgrupoKey])) {
                     $grouped[$groupKey]['subgrupos'][$subgrupoKey] = [
                         'nitKey' => $nitKey,
+                        'empresaCodigoCliente' => $empresaCodigoCliente,
                         'cantidadVentas' => 0,
                         'cantidadDetalles' => 0,
                         'totalCantidad' => 0.0,
@@ -3236,12 +3315,14 @@ class VentaController extends Controller
                         'numeroFactura' => $venta['numeroFactura'] ?? null,
                         'totalFactura' => round((float) ($venta['total'] ?? $totalLinea), 2),
                         'notaFactura' => $venta['notaFactura'] ?? null,
+                        'multaFactura' => $venta['multaFactura'] ?? null,
                         'nit' => $nitKey,
                         'razonSocial' => $razonSocialKey,
                         'servicio' => $servicio,
                         'descripcion' => $descripcion,
                         'codigoOrden' => $venta['codigoOrden'] ?? '',
                         'codigoSeguimiento' => $venta['codigoSeguimiento'] ?? '',
+                        'empresaCodigoCliente' => $empresaCodigoCliente,
                         'fecha' => $fecha,
                         'tipoLinea' => $esAjusteConciliacion ? 'conciliacion' : ($item['tipoLinea'] ?? 'servicio'),
                         'totalLinea' => round($totalLinea, 2),
@@ -3257,6 +3338,7 @@ class VentaController extends Controller
                     ->map(function (array $subgrupo) use ($includeRows) {
                         return [
                             'nit' => $subgrupo['nitKey'] === 'SIN-NIT' ? 'SIN NIT' : $subgrupo['nitKey'],
+                            'empresaCodigoCliente' => $subgrupo['empresaCodigoCliente'] !== '' ? $subgrupo['empresaCodigoCliente'] : null,
                             'cantidadVentas' => (int) $subgrupo['cantidadVentas'],
                             'cantidadDetalles' => (int) $subgrupo['cantidadDetalles'],
                             'totalCantidad' => round((float) $subgrupo['totalCantidad'], 2),
@@ -5782,6 +5864,7 @@ class VentaController extends Controller
             'es_cuenta_por_cobrar' => (bool) ($cart->es_cuenta_por_cobrar ?? false),
             'empresa_nombre' => (string) ($cart->empresa_nombre ?? ''),
             'empresa_sigla' => (string) ($cart->empresa_sigla ?? ''),
+            'empresaCodigoCliente' => (string) ($cart->empresa_codigo_cliente ?? ''),
             'qr_transaction_id' => $cart->qr_transaction_id,
             'respuesta_emision' => $respuestaEmision,
             'tipo_documento' => $resolvedTipoDocumento,
@@ -6460,7 +6543,7 @@ class VentaController extends Controller
         if (! $this->hasVentaContratoPdfColumns()) {
             return response()->json([
                 'ok' => false,
-                'message' => 'La base de datos aun no tiene habilitado el PDF de contrato.',
+                'message' => 'La base de datos aun no tiene habilitada la carga de documentos de contrato.',
             ], 409);
         }
 
@@ -6473,24 +6556,24 @@ class VentaController extends Controller
         if (! $this->isContractVenta($venta)) {
             return response()->json([
                 'ok' => false,
-                'message' => 'Solo las ventas de contrato permiten adjuntar un PDF.',
+                'message' => 'Solo las ventas de contrato permiten adjuntar un documento.',
             ], 422);
         }
 
         $validated = $request->validate([
-            'archivo' => ['required', 'file', 'max:20480', 'mimes:pdf'],
+            'archivo' => ['required', 'file', 'max:20480', 'mimes:pdf,doc,docx'],
         ]);
 
         $file = $validated['archivo'];
+        $extension = $this->serviceDocumentExtension($file);
         $folderRelative = 'uploads/ventas/contratos/'.now()->format('Y/m');
         $folder = public_path($folderRelative);
         if (! is_dir($folder)) {
             mkdir($folder, 0755, true);
         }
 
-        $extension = 'pdf';
         $originalName = $file->getClientOriginalName();
-        $originalMime = $file->getClientMimeType() ?: 'application/pdf';
+        $originalMime = $file->getMimeType() ?: $file->getClientMimeType() ?: 'application/octet-stream';
         $originalSize = (int) ($file->getSize() ?: 0);
         $filename = 'contrato-'.$venta->id.'-'.now()->format('Ymd-His').'-'.Str::random(8).'.'.$extension;
         $file->move($folder, $filename);
@@ -6523,17 +6606,25 @@ class VentaController extends Controller
 
         return response()->json([
             'ok' => true,
-            'message' => 'PDF de contrato cargado correctamente.',
+            'message' => 'Documento de contrato cargado correctamente.',
             'contratoPdf' => $this->contratoPdfPayloadForVenta($venta),
         ]);
     }
 
     public function uploadNotaFactura(Request $request, Venta $venta)
     {
-        if (! $this->hasVentaNotaFacturaColumns()) {
+        $tipoDocumento = strtolower(trim((string) $request->input('tipoDocumento', 'nota')));
+        if (! in_array($tipoDocumento, ['nota', 'multa'], true)) {
+            return response()->json(['ok' => false, 'message' => 'El tipo debe ser nota o multa.'], 422);
+        }
+
+        $columnsEnabled = $tipoDocumento === 'multa'
+            ? $this->hasVentaMultaColumns()
+            : $this->hasVentaNotaFacturaColumns();
+        if (! $columnsEnabled) {
             return response()->json([
                 'ok' => false,
-                'message' => 'La base de datos aun no tiene habilitada la carga de notas por factura. Aplica la migracion pendiente.',
+                'message' => 'La base de datos aún no tiene habilitada la carga de notas y multas. Aplica la migración pendiente.',
             ], 409);
         }
 
@@ -6546,47 +6637,76 @@ class VentaController extends Controller
         if (! $this->isContractVenta($venta)) {
             return response()->json([
                 'ok' => false,
-                'message' => 'Solo las facturas de servicios contrato permiten adjuntar una nota de pago.',
+                'message' => 'Solo las facturas de servicios contrato permiten adjuntar notas o multas.',
             ], 422);
         }
 
         $validated = $request->validate([
-            'archivo' => ['required', 'file', 'max:20480', 'mimes:pdf'],
+            'archivo' => ['required', 'file', 'max:20480', 'mimes:pdf,doc,docx'],
+            'tipoDocumento' => ['required', 'in:nota,multa'],
+            'numeroDocumento' => ['required', 'string', 'max:80'],
             'importe' => ['required', 'numeric', 'min:0'],
-            'fechaNota' => ['required', 'date_format:Y-m-d'],
+            'fechaDocumento' => ['required', 'date_format:Y-m-d'],
+            'empresaCodigoCliente' => ['nullable', 'string', 'max:60'],
         ]);
 
         $file = $validated['archivo'];
-        $folderRelative = 'uploads/ventas/notas/'.now()->format('Y/m');
+        $extension = $this->serviceDocumentExtension($file);
+        $tipoDocumento = $validated['tipoDocumento'];
+        $esMulta = $tipoDocumento === 'multa';
+        $folderRelative = 'uploads/ventas/documentos-contrato/'.$tipoDocumento.'/'.now()->format('Y/m');
         $folder = public_path($folderRelative);
         if (! is_dir($folder)) {
             mkdir($folder, 0755, true);
         }
 
         $originalName = $file->getClientOriginalName();
-        $originalMime = $file->getClientMimeType() ?: 'application/pdf';
+        $originalMime = $file->getMimeType() ?: $file->getClientMimeType() ?: 'application/octet-stream';
         $originalSize = (int) ($file->getSize() ?: 0);
-        $filename = 'nota-factura-'.$venta->id.'-'.now()->format('Ymd-His').'-'.Str::random(8).'.pdf';
+        $filename = $tipoDocumento.'-'.$venta->id.'-'.now()->format('Ymd-His').'-'.Str::random(8).'.'.$extension;
         $file->move($folder, $filename);
         $storedPath = $folder.DIRECTORY_SEPARATOR.$filename;
         $storedSize = is_file($storedPath) ? (int) filesize($storedPath) : $originalSize;
 
-        $previousPath = trim((string) ($venta->nota_factura_pdf_path ?? ''));
+        $pathColumn = $esMulta ? 'multa_documento_path' : 'nota_factura_pdf_path';
+        $previousPath = trim((string) ($venta->{$pathColumn} ?? ''));
         $currentUser = Auth::guard('api')->user() ?? $request->user();
-
-        try {
-            $venta->forceFill([
+        $documentFields = $esMulta
+            ? [
+                'multa_documento_path' => $folderRelative.'/'.$filename,
+                'multa_documento_nombre' => $originalName,
+                'multa_documento_mime' => $originalMime,
+                'multa_documento_size' => $storedSize,
+                'multa_numero' => trim($validated['numeroDocumento']),
+                'multa_importe' => round((float) $validated['importe'], 2),
+                'multa_fecha' => $validated['fechaDocumento'],
+                'multa_subido_at' => now(),
+                'multa_subido_por_user_id' => $currentUser->id ?? null,
+                'multa_subido_por_nombre' => trim((string) data_get($currentUser, 'nombre', data_get($currentUser, 'name', data_get($currentUser, 'email', '')))) ?: null,
+                'multa_subido_por_email' => trim((string) ($currentUser->email ?? '')) ?: null,
+            ]
+            : [
                 'nota_factura_pdf_path' => $folderRelative.'/'.$filename,
                 'nota_factura_pdf_nombre' => $originalName,
                 'nota_factura_pdf_mime' => $originalMime,
                 'nota_factura_pdf_size' => $storedSize,
+                'nota_factura_numero' => trim($validated['numeroDocumento']),
                 'nota_factura_importe' => round((float) $validated['importe'], 2),
-                'nota_factura_fecha' => $validated['fechaNota'],
+                'nota_factura_fecha' => $validated['fechaDocumento'],
                 'nota_factura_subido_at' => now(),
                 'nota_factura_subido_por_user_id' => $currentUser->id ?? null,
                 'nota_factura_subido_por_nombre' => trim((string) data_get($currentUser, 'nombre', data_get($currentUser, 'name', data_get($currentUser, 'email', '')))) ?: null,
                 'nota_factura_subido_por_email' => trim((string) ($currentUser->email ?? '')) ?: null,
-            ])->save();
+            ];
+
+        if (array_key_exists('empresaCodigoCliente', $validated) && Schema::hasColumn('ventas', 'empresa_codigo_cliente')) {
+            $documentFields['empresa_codigo_cliente'] = trim((string) $validated['empresaCodigoCliente']) !== ''
+                ? trim((string) $validated['empresaCodigoCliente'])
+                : null;
+        }
+
+        try {
+            $venta->forceFill($documentFields)->save();
         } catch (\Throwable $exception) {
             if (is_file($storedPath)) {
                 @unlink($storedPath);
@@ -6603,14 +6723,39 @@ class VentaController extends Controller
 
         $venta->refresh();
         $notaFactura = $this->notaFacturaPayloadForVenta($venta);
+        $multaFactura = $this->multaFacturaPayloadForVenta($venta);
+        $documento = $esMulta ? $multaFactura : $notaFactura;
 
         return response()->json([
             'ok' => true,
-            'message' => $notaFactura['coincide']
-                ? 'Nota cargada. El importe coincide con el total de la factura.'
-                : 'Nota cargada, pero el importe no coincide con el total de la factura. Revisa la diferencia.',
+            'message' => $esMulta
+                ? 'Multa cargada correctamente. Su importe se registra por separado del total facturado.'
+                : ($notaFactura['coincide']
+                    ? 'Nota cargada. El importe coincide con el total de la factura.'
+                    : 'Nota cargada, pero el importe no coincide con el total de la factura. Revisa la diferencia.'),
+            'documentoContrato' => $documento,
             'notaFactura' => $notaFactura,
+            'multaFactura' => $multaFactura,
+            'empresaCodigoCliente' => $venta->empresa_codigo_cliente ?? null,
         ]);
+    }
+
+    private function serviceDocumentExtension($file): string
+    {
+        $allowedExtensions = ['pdf', 'doc', 'docx'];
+        $detectedExtension = strtolower((string) $file->guessExtension());
+        $originalExtension = strtolower((string) $file->getClientOriginalExtension());
+        $extension = in_array($detectedExtension, $allowedExtensions, true)
+            ? $detectedExtension
+            : $originalExtension;
+
+        if (! in_array($extension, $allowedExtensions, true)) {
+            throw ValidationException::withMessages([
+                'archivo' => 'El documento debe ser PDF, DOC o DOCX.',
+            ]);
+        }
+
+        return $extension;
     }
 
     // =========================
