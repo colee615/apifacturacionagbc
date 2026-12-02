@@ -3251,7 +3251,7 @@ class VentaController extends Controller
         }
 
         $clientes = collect(array_values($grouped))
-            ->map(function (array $group) {
+            ->map(function (array $group) use ($includeRows) {
                 $nits = array_values(array_keys($group['nits']));
                 $subgrupos = collect(array_values($group['subgrupos']))
                     ->map(function (array $subgrupo) use ($includeRows) {
