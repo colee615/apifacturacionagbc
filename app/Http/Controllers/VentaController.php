@@ -3254,7 +3254,7 @@ class VentaController extends Controller
             ->map(function (array $group) {
                 $nits = array_values(array_keys($group['nits']));
                 $subgrupos = collect(array_values($group['subgrupos']))
-                    ->map(function (array $subgrupo) {
+                    ->map(function (array $subgrupo) use ($includeRows) {
                         return [
                             'nit' => $subgrupo['nitKey'] === 'SIN-NIT' ? 'SIN NIT' : $subgrupo['nitKey'],
                             'cantidadVentas' => (int) $subgrupo['cantidadVentas'],
