@@ -25,6 +25,7 @@ Route::middleware(['jwt.auth'])->group(function () {
    Route::get('/ventas/reportes/servicios/detalle', 'VentaController@reporteServicioDetalle')->middleware('permission:ventas.read');
    Route::get('/ventas/reportes/servicios-contrato', 'VentaController@reporteServiciosContrato')->middleware('permission:ventas.read');
    Route::get('/ventas/reportes/servicios-contrato/detalle', 'VentaController@reporteServiciosContratoDetalle')->middleware('permission:ventas.read');
+   Route::put('/ventas/reportes/servicios-contrato/retencion', 'VentaController@guardarRetencionServiciosContrato')->middleware('permission:ventas.write');
    Route::get('/ventas/reportes/resumen', 'VentaController@reporteVentas')->middleware('permission:ventas.read');
    Route::get('/ventas/reportes/auditoria-financiera', 'VentaController@auditoriaFinanciera')->middleware('permission:ventas.read');
    Route::get('/ventas/reportes/trazabilidad-tarifas', 'VentaController@trazabilidadTarifas')->middleware('permission:ventas.read');
@@ -41,6 +42,7 @@ Route::middleware(['jwt.auth'])->group(function () {
    Route::post('/ventas/contingencia-cafc-seleccion', 'VentaController@emitirContingenciaCafcSeleccionadas')->middleware('permission:ventas.write');
    Route::post('/ventas/{venta}/contrato-pdf', 'VentaController@uploadContratoPdf')->middleware('permission:ventas.write');
    Route::post('/ventas/{venta}/nota-factura', 'VentaController@uploadNotaFactura')->middleware('permission:ventas.write');
+   Route::post('/ventas/{venta}/cobrar-conforme', 'VentaController@cobrarConformeServiciosContrato')->middleware('permission:ventas.write');
    Route::get('/ventas/consultar-paquete/{codigoSeguimientoPaquete}', 'VentaController@consultarPaquete')->middleware('permission:ventas.read');
    Route::get('/ventas/consultar/{codigoSeguimiento}', 'VentaController@consultarVenta')->middleware('permission:ventas.read');
    Route::get('/ventas/anulacion/guard-status', 'VentaController@anulacionGuardStatus')->middleware('permission:ventas.read');
