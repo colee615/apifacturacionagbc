@@ -6636,29 +6636,20 @@ class VentaController extends Controller
             ], 422);
         }
 
-        $tieneMulta = $request->boolean('tieneMulta');
-        $rules = [
+        $validated = $request->validate([
             'archivoNota' => ['required', 'file', 'max:20480', 'mimes:pdf,doc,docx'],
             'numeroNota' => ['required', 'string', 'max:80'],
             'importeNota' => ['required', 'numeric', 'min:0'],
             'fechaNota' => ['required', 'date_format:Y-m-d'],
-            'tieneMulta' => ['required', 'boolean'],
+            'multaImporte' => ['nullable', 'numeric', 'min:0'],
             'empresaCodigoCliente' => ['nullable', 'string', 'max:60'],
-        ];
-        if ($tieneMulta) {
-            $rules += [
-                'numeroMulta' => ['required', 'string', 'max:80'],
-                'importeMulta' => ['required', 'numeric', 'min:0'],
-                'fechaMulta' => ['required', 'date_format:Y-m-d'],
-                'archivoMulta' => ['nullable', 'file', 'max:20480', 'mimes:pdf,doc,docx'],
-            ];
-        }
-        $validated = $request->validate($rules);
+        ]);
 
-        if ($tieneMulta && ! $this->hasVentaMultaColumns()) {
+        $multaImporte = $validated['multaImporte'] ?? null;
+        if ($multaImporte !== null && ! $this->hasVentaMultaColumns()) {
             return response()->json([
                 'ok' => false,
-                'message' => 'La base de datos aún no tiene habilitados los campos de multa. Aplica la migración pendiente.',
+                'message' => 'La base de datos aún no tiene habilitado el campo de multa. Aplica la migración pendiente.',
             ], 409);
         }
 
@@ -6686,28 +6677,6 @@ class VentaController extends Controller
             $noteOriginalName = $noteFile->getClientOriginalName();
             $noteOriginalMime = $noteFile->getMimeType() ?: $noteFile->getClientMimeType() ?: 'application/octet-stream';
 
-            $fineFile = $tieneMulta ? ($validated['archivoMulta'] ?? null) : null;
-            $fineStoredPath = null;
-            $fineFolderRelative = null;
-            $fineFilename = null;
-            $fineStoredSize = null;
-            $fineOriginalName = null;
-            $fineOriginalMime = null;
-            if ($fineFile) {
-                $fineFolderRelative = 'uploads/ventas/documentos-contrato/multa/'.$now->format('Y/m');
-                $fineFolder = public_path($fineFolderRelative);
-                if (! is_dir($fineFolder) && ! mkdir($fineFolder, 0755, true) && ! is_dir($fineFolder)) {
-                    throw new \RuntimeException('No se pudo crear la carpeta para guardar el respaldo de multa.');
-                }
-                $fineExtension = $this->serviceDocumentExtension($fineFile);
-                $fineFilename = 'multa-'.$venta->id.'-'.$now->format('Ymd-His').'-'.Str::random(8).'.'.$fineExtension;
-                $fineFile->move($fineFolder, $fineFilename);
-                $fineStoredPath = $fineFolder.DIRECTORY_SEPARATOR.$fineFilename;
-                $newPaths[] = $fineStoredPath;
-                $fineStoredSize = is_file($fineStoredPath) ? (int) filesize($fineStoredPath) : (int) ($fineFile->getSize() ?: 0);
-                $fineOriginalName = $fineFile->getClientOriginalName();
-                $fineOriginalMime = $fineFile->getMimeType() ?: $fineFile->getClientMimeType() ?: 'application/octet-stream';
-            }
         } catch (\Throwable $exception) {
             foreach ($newPaths as $newPath) {
                 if (is_file($newPath)) @unlink($newPath);
@@ -6730,39 +6699,19 @@ class VentaController extends Controller
         ];
 
         if ($this->hasVentaMultaColumns()) {
-            if ($tieneMulta) {
-                $documentFields += [
-                    'multa_numero' => trim($validated['numeroMulta']),
-                    'multa_importe' => round((float) $validated['importeMulta'], 2),
-                    'multa_fecha' => $validated['fechaMulta'],
-                ];
-                if ($fineFile) {
-                    $documentFields += [
-                        'multa_documento_path' => $fineFolderRelative.'/'.$fineFilename,
-                        'multa_documento_nombre' => $fineOriginalName,
-                        'multa_documento_mime' => $fineOriginalMime,
-                        'multa_documento_size' => $fineStoredSize,
-                        'multa_subido_at' => $now,
-                        'multa_subido_por_user_id' => $currentUser->id ?? null,
-                        'multa_subido_por_nombre' => trim((string) data_get($currentUser, 'nombre', data_get($currentUser, 'name', data_get($currentUser, 'email', '')))) ?: null,
-                        'multa_subido_por_email' => trim((string) ($currentUser->email ?? '')) ?: null,
-                    ];
-                }
-            } else {
-                $documentFields += [
-                    'multa_documento_path' => null,
-                    'multa_documento_nombre' => null,
-                    'multa_documento_mime' => null,
-                    'multa_documento_size' => null,
-                    'multa_numero' => null,
-                    'multa_importe' => null,
-                    'multa_fecha' => null,
-                    'multa_subido_at' => null,
-                    'multa_subido_por_user_id' => null,
-                    'multa_subido_por_nombre' => null,
-                    'multa_subido_por_email' => null,
-                ];
-            }
+            $documentFields += [
+                'multa_documento_path' => null,
+                'multa_documento_nombre' => null,
+                'multa_documento_mime' => null,
+                'multa_documento_size' => null,
+                'multa_numero' => null,
+                'multa_importe' => $multaImporte !== null ? round((float) $multaImporte, 2) : null,
+                'multa_fecha' => null,
+                'multa_subido_at' => null,
+                'multa_subido_por_user_id' => null,
+                'multa_subido_por_nombre' => null,
+                'multa_subido_por_email' => null,
+            ];
         }
 
         if (array_key_exists('empresaCodigoCliente', $validated) && Schema::hasColumn('ventas', 'empresa_codigo_cliente')) {
@@ -6780,7 +6729,7 @@ class VentaController extends Controller
             throw $exception;
         }
 
-        foreach ([$oldNotePath, (! $tieneMulta || $fineFile) ? $oldFinePath : ''] as $previousPath) {
+        foreach ([$oldNotePath, $oldFinePath] as $previousPath) {
             if ($previousPath !== '') {
                 $previousFullPath = public_path($previousPath);
                 if (is_file($previousFullPath)) {
@@ -6795,8 +6744,8 @@ class VentaController extends Controller
         $message = $notaFactura['coincide']
             ? 'Nota cargada. El importe coincide con el total de la factura.'
             : 'Nota cargada, pero el importe no coincide con el total de la factura. Revisa la diferencia.';
-        if ($tieneMulta) {
-            $message .= ' La multa quedó asociada a la nota.';
+        if ($multaImporte !== null) {
+            $message .= ' Multa registrada: Bs '.number_format((float) $multaImporte, 2, ',', '.').'.';
         }
 
         return response()->json([
