@@ -111,6 +111,7 @@ trait StreamsServiceReports
             Schema::hasColumn('ventas', 'empresa_codigo_cliente') ? 'empresa_codigo_cliente' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_numero') ? 'nota_factura_numero' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_path') ? 'nota_factura_pdf_path' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_documentos') ? 'nota_factura_documentos' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_nombre') ? 'nota_factura_pdf_nombre' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_mime') ? 'nota_factura_pdf_mime' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_size') ? 'nota_factura_pdf_size' : null,

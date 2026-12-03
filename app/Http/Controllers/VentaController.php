@@ -692,9 +692,18 @@ class VentaController extends Controller
         }
 
         $path = trim((string) ($venta->nota_factura_pdf_path ?? ''));
-        if ($path === '') {
+        $documentos = $this->notaFacturaDocumentosForVenta($venta);
+        if ($path === '' && ! $documentos) {
             return null;
         }
+
+        $principal = $documentos[0] ?? [
+            'path' => $path,
+            'url' => $this->notaFacturaUrl($path),
+            'nombre' => $venta->nota_factura_pdf_nombre,
+            'mime' => $venta->nota_factura_pdf_mime,
+            'size' => isset($venta->nota_factura_pdf_size) ? (int) $venta->nota_factura_pdf_size : null,
+        ];
 
         $importe = round((float) ($venta->nota_factura_importe ?? 0), 2);
         $importeFactura = round((float) ($venta->total ?? 0), 2);
@@ -702,11 +711,12 @@ class VentaController extends Controller
 
         return [
             'numero' => $venta->nota_factura_numero,
-            'path' => $path,
-            'url' => $this->notaFacturaUrl($path),
-            'nombre' => $venta->nota_factura_pdf_nombre,
-            'mime' => $venta->nota_factura_pdf_mime,
-            'size' => isset($venta->nota_factura_pdf_size) ? (int) $venta->nota_factura_pdf_size : null,
+            'path' => $principal['path'] ?? null,
+            'url' => $principal['url'] ?? null,
+            'nombre' => $principal['nombre'] ?? null,
+            'mime' => $principal['mime'] ?? null,
+            'size' => $principal['size'] ?? null,
+            'documentos' => $documentos,
             'importe' => $importe,
             'fecha' => $venta->nota_factura_fecha,
             'subidoAt' => $venta->nota_factura_subido_at,
@@ -717,6 +727,51 @@ class VentaController extends Controller
             'diferencia' => $diferencia,
             'coincide' => abs($diferencia) <= 0.01,
         ];
+    }
+
+    private function notaFacturaDocumentosForVenta(Venta $venta): array
+    {
+        $raw = Schema::hasColumn('ventas', 'nota_factura_documentos')
+            ? $venta->getAttribute('nota_factura_documentos')
+            : null;
+        $decoded = is_array($raw) ? $raw : json_decode((string) $raw, true);
+        $documentos = [];
+
+        foreach (is_array($decoded) ? $decoded : [] as $documento) {
+            if (! is_array($documento)) {
+                continue;
+            }
+
+            $path = trim((string) ($documento['path'] ?? ''));
+            if ($path === '') {
+                continue;
+            }
+
+            $documentos[] = [
+                'path' => $path,
+                'url' => $this->notaFacturaUrl($path),
+                'nombre' => $documento['nombre'] ?? null,
+                'mime' => $documento['mime'] ?? null,
+                'size' => isset($documento['size']) ? (int) $documento['size'] : null,
+                'subidoAt' => $documento['subidoAt'] ?? null,
+            ];
+        }
+
+        // Include notes uploaded before multiple-document support was added.
+        $legacyPath = trim((string) ($venta->nota_factura_pdf_path ?? ''));
+        $legacyExists = $legacyPath !== '' && collect($documentos)->contains('path', $legacyPath);
+        if ($legacyPath !== '' && ! $legacyExists) {
+            array_unshift($documentos, [
+                'path' => $legacyPath,
+                'url' => $this->notaFacturaUrl($legacyPath),
+                'nombre' => $venta->nota_factura_pdf_nombre,
+                'mime' => $venta->nota_factura_pdf_mime,
+                'size' => isset($venta->nota_factura_pdf_size) ? (int) $venta->nota_factura_pdf_size : null,
+                'subidoAt' => $venta->nota_factura_subido_at,
+            ]);
+        }
+
+        return $documentos;
     }
 
     private function hasVentaMultaColumns(): bool
@@ -6623,6 +6678,13 @@ class VentaController extends Controller
             ], 409);
         }
 
+        if (! Schema::hasColumn('ventas', 'nota_factura_documentos')) {
+            return response()->json([
+                'ok' => false,
+                'message' => 'La base de datos aún no permite varios documentos por nota. Aplica la migración pendiente.',
+            ], 409);
+        }
+
         $filters = $this->requestIdentityFilters($request);
         $venta = $this->applyVentaFilters(
             Venta::query()->whereKey($venta->id),
@@ -6637,13 +6699,25 @@ class VentaController extends Controller
         }
 
         $validated = $request->validate([
-            'archivoNota' => ['required', 'file', 'max:20480', 'mimes:pdf,doc,docx'],
+            'archivoNotas' => ['sometimes', 'array', 'min:1', 'max:10'],
+            'archivoNotas.*' => ['file', 'max:20480', 'mimes:pdf,doc,docx'],
+            'archivoNota' => ['sometimes', 'file', 'max:20480', 'mimes:pdf,doc,docx'],
             'numeroNota' => ['required', 'string', 'max:80'],
             'importeNota' => ['required', 'numeric', 'min:0'],
             'fechaNota' => ['required', 'date_format:Y-m-d'],
             'multaImporte' => ['nullable', 'numeric', 'min:0'],
             'empresaCodigoCliente' => ['nullable', 'string', 'max:60'],
         ]);
+
+        $noteFiles = array_values($validated['archivoNotas'] ?? []);
+        if (! empty($validated['archivoNota'])) {
+            $noteFiles[] = $validated['archivoNota'];
+        }
+        if (! $noteFiles) {
+            throw ValidationException::withMessages([
+                'archivoNotas' => 'Adjunta al menos un documento de respaldo para la nota.',
+            ]);
+        }
 
         $multaImporte = $validated['multaImporte'] ?? null;
         if ($multaImporte !== null && ! $this->hasVentaMultaColumns()) {
@@ -6654,13 +6728,12 @@ class VentaController extends Controller
         }
 
         $currentUser = Auth::guard('api')->user() ?? $request->user();
-        $oldNotePath = trim((string) ($venta->nota_factura_pdf_path ?? ''));
         $oldFinePath = $this->hasVentaMultaColumns()
             ? trim((string) ($venta->multa_documento_path ?? ''))
             : '';
         $newPaths = [];
+        $newDocuments = [];
         $now = now();
-        $noteFile = $validated['archivoNota'];
         $noteFolderRelative = 'uploads/ventas/documentos-contrato/nota/'.$now->format('Y/m');
         $noteFolder = public_path($noteFolderRelative);
         if (! is_dir($noteFolder) && ! mkdir($noteFolder, 0755, true) && ! is_dir($noteFolder)) {
@@ -6668,14 +6741,20 @@ class VentaController extends Controller
         }
 
         try {
-            $noteExtension = $this->serviceDocumentExtension($noteFile);
-            $noteFilename = 'nota-'.$venta->id.'-'.$now->format('Ymd-His').'-'.Str::random(8).'.'.$noteExtension;
-            $noteFile->move($noteFolder, $noteFilename);
-            $noteStoredPath = $noteFolder.DIRECTORY_SEPARATOR.$noteFilename;
-            $newPaths[] = $noteStoredPath;
-            $noteStoredSize = is_file($noteStoredPath) ? (int) filesize($noteStoredPath) : (int) ($noteFile->getSize() ?: 0);
-            $noteOriginalName = $noteFile->getClientOriginalName();
-            $noteOriginalMime = $noteFile->getMimeType() ?: $noteFile->getClientMimeType() ?: 'application/octet-stream';
+            foreach ($noteFiles as $noteFile) {
+                $noteExtension = $this->serviceDocumentExtension($noteFile);
+                $noteFilename = 'nota-'.$venta->id.'-'.$now->format('Ymd-His').'-'.Str::random(8).'.'.$noteExtension;
+                $noteFile->move($noteFolder, $noteFilename);
+                $noteStoredPath = $noteFolder.DIRECTORY_SEPARATOR.$noteFilename;
+                $newPaths[] = $noteStoredPath;
+                $newDocuments[] = [
+                    'path' => $noteFolderRelative.'/'.$noteFilename,
+                    'nombre' => $noteFile->getClientOriginalName(),
+                    'mime' => $noteFile->getMimeType() ?: $noteFile->getClientMimeType() ?: 'application/octet-stream',
+                    'size' => is_file($noteStoredPath) ? (int) filesize($noteStoredPath) : (int) ($noteFile->getSize() ?: 0),
+                    'subidoAt' => $now->toDateTimeString(),
+                ];
+            }
 
         } catch (\Throwable $exception) {
             foreach ($newPaths as $newPath) {
@@ -6684,11 +6763,19 @@ class VentaController extends Controller
             throw $exception;
         }
 
+        $documentosPrevios = array_map(static function (array $documento): array {
+            unset($documento['url']);
+            return $documento;
+        }, $this->notaFacturaDocumentosForVenta($venta));
+        $documentosNota = array_merge($documentosPrevios, $newDocuments);
+        $documentoPrincipal = $documentosNota[0] ?? $newDocuments[0];
+
         $documentFields = [
-            'nota_factura_pdf_path' => $noteFolderRelative.'/'.$noteFilename,
-            'nota_factura_pdf_nombre' => $noteOriginalName,
-            'nota_factura_pdf_mime' => $noteOriginalMime,
-            'nota_factura_pdf_size' => $noteStoredSize,
+            'nota_factura_documentos' => json_encode($documentosNota, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'nota_factura_pdf_path' => $documentoPrincipal['path'],
+            'nota_factura_pdf_nombre' => $documentoPrincipal['nombre'] ?? null,
+            'nota_factura_pdf_mime' => $documentoPrincipal['mime'] ?? null,
+            'nota_factura_pdf_size' => $documentoPrincipal['size'] ?? null,
             'nota_factura_numero' => trim($validated['numeroNota']),
             'nota_factura_importe' => round((float) $validated['importeNota'], 2),
             'nota_factura_fecha' => $validated['fechaNota'],
@@ -6729,7 +6816,7 @@ class VentaController extends Controller
             throw $exception;
         }
 
-        foreach ([$oldNotePath, $oldFinePath] as $previousPath) {
+        foreach ([$oldFinePath] as $previousPath) {
             if ($previousPath !== '') {
                 $previousFullPath = public_path($previousPath);
                 if (is_file($previousFullPath)) {
