@@ -24,6 +24,7 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
@@ -6865,10 +6866,7 @@ class VentaController extends Controller
         $newDocuments = [];
         $now = now();
         $noteFolderRelative = 'uploads/ventas/documentos-contrato/nota/'.$now->format('Y/m');
-        $noteFolder = public_path($noteFolderRelative);
-        if ($noteFiles && ! is_dir($noteFolder) && ! mkdir($noteFolder, 0755, true) && ! is_dir($noteFolder)) {
-            throw new \RuntimeException('No se pudo crear la carpeta para guardar la nota.');
-        }
+        $noteStorage = $noteFiles ? Storage::disk('public') : null;
 
         try {
             foreach ($noteFiles as $noteFile) {
@@ -6877,22 +6875,23 @@ class VentaController extends Controller
                 $originalName = $noteFile->getClientOriginalName();
                 $originalMime = $noteFile->getMimeType() ?: $noteFile->getClientMimeType() ?: 'application/octet-stream';
                 $originalSize = (int) ($noteFile->getSize() ?: 0);
-                $noteFile->move($noteFolder, $noteFilename);
-                $noteStoredPath = $noteFolder.DIRECTORY_SEPARATOR.$noteFilename;
+                $noteStoredPath = $noteFolderRelative.'/'.$noteFilename;
                 $newPaths[] = $noteStoredPath;
+                if ($noteStorage->putFileAs($noteFolderRelative, $noteFile, $noteFilename) === false) {
+                    Log::error('ventas.notaFactura.archivo_no_guardado', ['venta_id' => $venta->id]);
+                    abort(500, 'No se pudo guardar el documento de respaldo de la nota.');
+                }
+
                 $newDocuments[] = [
-                    'path' => $noteFolderRelative.'/'.$noteFilename,
+                    'path' => 'storage/'.$noteStoredPath,
                     'nombre' => $originalName,
                     'mime' => $originalMime,
-                    'size' => is_file($noteStoredPath) ? (int) filesize($noteStoredPath) : $originalSize,
+                    'size' => $originalSize,
                     'subidoAt' => $now->toDateTimeString(),
                 ];
             }
-
         } catch (\Throwable $exception) {
-            foreach ($newPaths as $newPath) {
-                if (is_file($newPath)) @unlink($newPath);
-            }
+            $noteStorage?->delete($newPaths);
             throw $exception;
         }
 
@@ -6962,9 +6961,7 @@ class VentaController extends Controller
                 return $oldFinePath;
             });
         } catch (\Throwable $exception) {
-            foreach ($newPaths as $newPath) {
-                if (is_file($newPath)) @unlink($newPath);
-            }
+            $noteStorage?->delete($newPaths);
             throw $exception;
         }
 
