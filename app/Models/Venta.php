@@ -14,6 +14,16 @@ class Venta extends Model
    public const CODIGO_ORDEN_OFICIAL_PREFIX = 'OFI-';
    public const CODIGO_ORDEN_PAD = 10;
 
+   protected $casts = [
+      'notas_cobranza' => 'array',
+      'contrato_pagos' => 'array',
+   ];
+
+   protected $hidden = [
+      'notas_cobranza',
+      'contrato_pagos',
+   ];
+
    public function detalleVentas()
    {
       return $this->hasMany(DetalleVenta::class);

@@ -112,6 +112,7 @@ trait StreamsServiceReports
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_numero') ? 'nota_factura_numero' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_path') ? 'nota_factura_pdf_path' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_documentos') ? 'nota_factura_documentos' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'notas_cobranza') ? 'notas_cobranza' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_nombre') ? 'nota_factura_pdf_nombre' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_mime') ? 'nota_factura_pdf_mime' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'nota_factura_pdf_size') ? 'nota_factura_pdf_size' : null,
@@ -130,6 +131,7 @@ trait StreamsServiceReports
             $includeContractNotes && Schema::hasColumn('ventas', 'contrato_pago_importe') ? 'contrato_pago_importe' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'contrato_pago_fecha') ? 'contrato_pago_fecha' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'contrato_pago_numero') ? 'contrato_pago_numero' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'contrato_pagos') ? 'contrato_pagos' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'contrato_cobrado_at') ? 'contrato_cobrado_at' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'contrato_cobrado_por_user_id') ? 'contrato_cobrado_por_user_id' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'contrato_cobrado_por_nombre') ? 'contrato_cobrado_por_nombre' : null,
@@ -399,6 +401,8 @@ trait StreamsServiceReports
             if ($itemsCount === 0 && $cartId > 0) {
                 $itemsCount = (int) ($itemsCountMaps['cart'][$cartId] ?? 0);
             }
+            $notas = $includeNotaFactura ? $this->notasCobranzaActivas($this->notasCobranzaGuardadas($venta)) : [];
+            $notasFactura = $this->notasCobranzaPayload($venta, $notas);
 
             $payload = [
                 'id' => $venta->id,
@@ -435,22 +439,10 @@ trait StreamsServiceReports
                 'total' => (float) $venta->total,
                 'cuf' => $venta->cuf,
                 'metodoPago' => (int) ($venta->metodoPago ?? 0),
-                'notaFactura' => $includeNotaFactura ? $this->notaFacturaPayloadForVenta($venta) : null,
-                'multaFactura' => $includeNotaFactura ? $this->multaFacturaPayloadForVenta($venta) : null,
-                'contratoCobro' => $includeNotaFactura ? [
-                    'estado' => (string) ($venta->contrato_cobro_estado ?? 'PENDIENTE'),
-                    'retencionPorcentaje' => isset($venta->contrato_cobro_retencion_porcentaje) ? (float) $venta->contrato_cobro_retencion_porcentaje : null,
-                    'retencionImporte' => isset($venta->contrato_cobro_retencion_importe) ? (float) $venta->contrato_cobro_retencion_importe : null,
-                    'multaImporte' => isset($venta->contrato_cobro_multa_importe) ? (float) $venta->contrato_cobro_multa_importe : null,
-                    'total' => isset($venta->contrato_cobro_total) ? (float) $venta->contrato_cobro_total : null,
-                    'importeNota' => isset($venta->contrato_cobro_importe_nota) ? (float) $venta->contrato_cobro_importe_nota : null,
-                    'importePagado' => isset($venta->contrato_pago_importe) ? (float) $venta->contrato_pago_importe : null,
-                    'fechaPago' => $venta->contrato_pago_fecha ?? null,
-                    'numeroPago' => $venta->contrato_pago_numero ?? null,
-                    'cobradoAt' => $venta->contrato_cobrado_at ?? null,
-                    'cobradoPorNombre' => $venta->contrato_cobrado_por_nombre ?? null,
-                    'cobradoPorEmail' => $venta->contrato_cobrado_por_email ?? null,
-                ] : null,
+                'notaFactura' => $notasFactura[0] ?? null,
+                'notasFactura' => $notasFactura,
+                'multaFactura' => $includeNotaFactura ? $this->multaFacturaPayloadForVenta($venta, $notas) : null,
+                'contratoCobro' => $includeNotaFactura ? $this->contratoCobroPayload($venta) : null,
                 'canal_operativo' => $venta->canal_operativo ?? 'normal',
                 'es_cuenta_por_cobrar' => (bool) ($venta->es_cuenta_por_cobrar ?? false),
                 'empresa_nombre' => (string) ($venta->empresa_nombre ?? ''),

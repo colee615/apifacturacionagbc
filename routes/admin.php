@@ -41,7 +41,11 @@ Route::middleware(['jwt.auth'])->group(function () {
    Route::post('/ventas/contingencia-cafc', 'VentaController@emitirContingenciaCafc')->middleware('permission:ventas.write');
    Route::post('/ventas/contingencia-cafc-seleccion', 'VentaController@emitirContingenciaCafcSeleccionadas')->middleware('permission:ventas.write');
    Route::post('/ventas/{venta}/contrato-pdf', 'VentaController@uploadContratoPdf')->middleware('permission:ventas.write');
-   Route::post('/ventas/{venta}/nota-factura', 'VentaController@uploadNotaFactura')->middleware('permission:ventas.write|ventas.contratos.cobros');
+   Route::post('/ventas/{venta}/nota-factura', 'VentaController@guardarNotaFactura')->defaults('nota', 'principal')->middleware('permission:ventas.write|ventas.contratos.cobros');
+   Route::post('/ventas/{venta}/notas-factura/{nota?}', 'VentaController@guardarNotaFactura')->middleware('permission:ventas.write|ventas.contratos.cobros');
+   Route::delete('/ventas/{venta}/notas-factura/{nota}', 'VentaController@eliminarNotaFactura')->middleware('permission:ventas.write|ventas.contratos.cobros');
+   Route::get('/ventas/{venta}/notas-factura/{nota}/documentos/{documento}', 'VentaController@verDocumentoNotaFactura')
+      ->whereNumber('documento')->middleware('permission:ventas.read');
    Route::post('/ventas/{venta}/cobrar-conforme', 'VentaController@cobrarConformeServiciosContrato')->middleware('permission:ventas.write|ventas.contratos.cobros');
    Route::get('/ventas/consultar-paquete/{codigoSeguimientoPaquete}', 'VentaController@consultarPaquete')->middleware('permission:ventas.read');
    Route::get('/ventas/consultar/{codigoSeguimiento}', 'VentaController@consultarVenta')->middleware('permission:ventas.read');
