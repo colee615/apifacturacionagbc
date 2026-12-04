@@ -21,7 +21,8 @@ class EnsureHasPermission
          return response()->json(['error' => 'No autenticado'], 401);
       }
 
-      $requestedPermissions = collect(explode(',', $permission))
+      // Laravel separa argumentos por comas. El separador | permite indicar permisos alternativos en un argumento.
+      $requestedPermissions = collect(preg_split('/[|,]/', $permission))
          ->map(fn($item) => trim((string) $item))
          ->filter()
          ->values();

@@ -749,6 +749,7 @@ class VentaController extends Controller
         $importe = round((float) ($venta->nota_factura_importe ?? 0), 2);
         $importeFactura = round((float) ($venta->total ?? 0), 2);
         $diferencia = round($importe - $importeFactura, 2);
+        $fechaNota = $venta->nota_factura_fecha;
 
         return [
             'numero' => $venta->nota_factura_numero,
@@ -759,7 +760,8 @@ class VentaController extends Controller
             'size' => $principal['size'] ?? null,
             'documentos' => $documentos,
             'importe' => $importe,
-            'fecha' => $venta->nota_factura_fecha,
+            'fecha' => $fechaNota,
+            'fechaLimitePago' => $fechaNota ? Carbon::parse($fechaNota)->addDays(30)->toDateString() : null,
             'subidoAt' => $venta->nota_factura_subido_at,
             'subidoPorUserId' => $venta->nota_factura_subido_por_user_id,
             'subidoPorNombre' => $venta->nota_factura_subido_por_nombre,
@@ -6832,8 +6834,6 @@ class VentaController extends Controller
             'importeNota' => ['required', 'numeric', 'min:0', 'max:9999999999.99'],
             'fechaNota' => ['required', 'date_format:Y-m-d'],
             'multaImporte' => ['nullable', 'numeric', 'min:0'],
-            'importePagado' => ['nullable', 'required_with:fechaPago', 'numeric', 'min:0', 'max:9999999999.99', 'decimal:0,2'],
-            'fechaPago' => ['nullable', 'required_with:importePagado', 'date_format:Y-m-d'],
             'empresaCodigoCliente' => ['nullable', 'string', 'max:60'],
         ]);
 
@@ -6858,14 +6858,6 @@ class VentaController extends Controller
 
         if ($multaImporte !== null && round((float) $multaImporte, 2) > round((float) $venta->total, 2)) {
             throw ValidationException::withMessages(['multaImporte' => 'La multa no puede superar el total de la factura.']);
-        }
-
-        $hasPaymentColumns = Schema::hasColumns('ventas', ['contrato_pago_importe', 'contrato_pago_fecha']);
-        if (! $hasPaymentColumns && isset($validated['importePagado'])) {
-            return response()->json([
-                'ok' => false,
-                'message' => 'El registro del importe y la fecha de pago aún no está habilitado en SAFE.',
-            ], 409);
         }
 
         $currentUser = Auth::guard('api')->user() ?? $request->user();
@@ -6930,11 +6922,6 @@ class VentaController extends Controller
             ];
         }
 
-        if ($hasPaymentColumns && (array_key_exists('importePagado', $validated) || array_key_exists('fechaPago', $validated))) {
-            $documentFields['contrato_pago_importe'] = $validated['importePagado'] ?? null;
-            $documentFields['contrato_pago_fecha'] = $validated['fechaPago'] ?? null;
-        }
-
         if (array_key_exists('empresaCodigoCliente', $validated) && Schema::hasColumn('ventas', 'empresa_codigo_cliente')) {
             $documentFields['empresa_codigo_cliente'] = trim((string) $validated['empresaCodigoCliente']) !== ''
                 ? trim((string) $validated['empresaCodigoCliente'])
@@ -6996,8 +6983,6 @@ class VentaController extends Controller
         $calculo = $this->calcularImportesCobroContrato($venta);
         $totalConRetencion = $calculo['totalConRetencion'];
         $diferenciaNota = round((float) ($notaFactura['importe'] ?? 0) - $totalConRetencion, 2);
-        $importePagado = isset($venta->contrato_pago_importe) ? (float) $venta->contrato_pago_importe : null;
-        $diferenciaPago = round($totalConRetencion - ($importePagado ?? 0.0), 2);
 
         return response()->json([
             'ok' => true,
@@ -7008,10 +6993,6 @@ class VentaController extends Controller
             'calculoCobro' => $calculo + [
                 'diferenciaNota' => $diferenciaNota,
                 'coincideNota' => abs($diferenciaNota) <= 0.01,
-                'importePagado' => $importePagado,
-                'fechaPago' => $venta->contrato_pago_fecha ?? null,
-                'diferenciaPago' => $diferenciaPago,
-                'coincidePago' => $importePagado !== null && $diferenciaPago === 0.0,
             ],
             'empresaCodigoCliente' => $venta->empresa_codigo_cliente ?? null,
         ]);
@@ -7028,6 +7009,7 @@ class VentaController extends Controller
             'contrato_cobro_importe_nota',
             'contrato_pago_importe',
             'contrato_pago_fecha',
+            'contrato_pago_numero',
             'contrato_cobrado_at',
             'contrato_cobrado_por_user_id',
             'contrato_cobrado_por_nombre',
@@ -7040,11 +7022,16 @@ class VentaController extends Controller
             ], 409);
         }
 
+        $pagoValidado = $request->validate([
+            'importePagado' => ['required', 'numeric', 'min:0', 'max:9999999999.99', 'decimal:0,2'],
+            'fechaPago' => ['required', 'date_format:Y-m-d'],
+            'numeroPago' => ['required', 'string', 'max:80'],
+        ]);
         $filters = $this->requestIdentityFilters($request);
         $user = Auth::guard('api')->user() ?? $request->user();
         $ventaId = $venta->id;
 
-        return DB::transaction(function () use ($ventaId, $filters, $user) {
+        return DB::transaction(function () use ($ventaId, $filters, $user, $pagoValidado) {
             $venta = $this->applyVentaFilters(
                 Venta::query()->whereKey($ventaId)->lockForUpdate(),
                 $filters
@@ -7075,20 +7062,14 @@ class VentaController extends Controller
                 ], 422);
             }
 
-            if ($venta->contrato_pago_importe === null || empty($venta->contrato_pago_fecha)) {
-                return response()->json([
-                    'ok' => false,
-                    'message' => 'Registra el importe pagado y la fecha del pago antes de confirmar el cobro.',
-                ], 422);
-            }
-
             $calculo = $this->calcularImportesCobroContrato($venta);
-            $importePagado = round((float) $venta->contrato_pago_importe, 2);
+            $importePagado = round((float) $pagoValidado['importePagado'], 2);
             $diferenciaPago = round($calculo['totalConRetencion'] - $importePagado, 2);
             $pago = [
                 'importeNota' => round((float) $importeNota, 2),
                 'importePagado' => $importePagado,
-                'fechaPago' => $venta->contrato_pago_fecha,
+                'fechaPago' => $pagoValidado['fechaPago'],
+                'numeroPago' => $pagoValidado['numeroPago'],
                 'diferenciaPago' => $diferenciaPago,
             ];
 
@@ -7109,6 +7090,9 @@ class VentaController extends Controller
                 'contrato_cobro_multa_importe' => $calculo['importeMulta'],
                 'contrato_cobro_total' => $calculo['totalConRetencion'],
                 'contrato_cobro_importe_nota' => $pago['importeNota'],
+                'contrato_pago_importe' => $pago['importePagado'],
+                'contrato_pago_fecha' => $pago['fechaPago'],
+                'contrato_pago_numero' => $pago['numeroPago'],
                 'contrato_cobrado_at' => now(),
                 'contrato_cobrado_por_user_id' => $user->id ?? null,
                 'contrato_cobrado_por_nombre' => trim((string) data_get($user, 'nombre', data_get($user, 'name', data_get($user, 'email', '')))) ?: null,
