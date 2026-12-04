@@ -2430,11 +2430,31 @@ class VentaController extends Controller
             ->values()
             ->all();
         $detalle['retencionPorcentaje'] = $this->retencionServiciosContratoPorcentaje($detalle['razonSocial'] ?? $razonSocial);
+        $detalle['garantiasAnuales'] = $this->garantiasAnualesServiciosContrato($empresa['rows'] ?? []);
 
         return response()->json([
             'filters' => $filters,
             'cliente' => $detalle,
         ]);
+    }
+
+    private function garantiasAnualesServiciosContrato(array $rows): array
+    {
+        return collect($rows)
+            ->filter(fn ($row) => ($row['ventaId'] ?? 0) > 0
+                && preg_match('/^\d{4}-\d{2}-\d{2}/', (string) ($row['fecha'] ?? ''))
+                && data_get($row, 'contratoCobro.estado') === 'COBRADO'
+                && (float) data_get($row, 'contratoCobro.retencionImporte', 0) > 0.0)
+            ->unique('ventaId')
+            ->groupBy(fn ($row) => (int) substr($row['fecha'], 0, 4))
+            ->map(fn ($facturas, $gestion) => [
+                'gestion' => (int) $gestion,
+                'cantidadFacturas' => $facturas->count(),
+                'importeRetenido' => round((float) $facturas->sum('contratoCobro.retencionImporte'), 2),
+            ])
+            ->sortKeysDesc()
+            ->values()
+            ->all();
     }
 
     public function guardarRetencionServiciosContrato(Request $request)
@@ -3471,6 +3491,7 @@ class VentaController extends Controller
                         'totalFactura' => round((float) ($venta['total'] ?? $totalLinea), 2),
                         'notaFactura' => $venta['notaFactura'] ?? null,
                         'multaFactura' => $venta['multaFactura'] ?? null,
+                        'contratoCobro' => $venta['contratoCobro'] ?? null,
                         'nit' => $nitKey,
                         'razonSocial' => $razonSocialKey,
                         'servicio' => $servicio,
@@ -6808,9 +6829,11 @@ class VentaController extends Controller
             'archivoNotas.*' => ['file', 'max:20480', 'mimes:pdf,doc,docx'],
             'archivoNota' => ['sometimes', 'file', 'max:20480', 'mimes:pdf,doc,docx'],
             'numeroNota' => ['required', 'string', 'max:80'],
-            'importeNota' => ['required', 'numeric', 'min:0'],
+            'importeNota' => ['required', 'numeric', 'min:0', 'max:9999999999.99'],
             'fechaNota' => ['required', 'date_format:Y-m-d'],
             'multaImporte' => ['nullable', 'numeric', 'min:0'],
+            'importePagado' => ['nullable', 'required_with:fechaPago', 'numeric', 'min:0', 'max:9999999999.99', 'decimal:0,2'],
+            'fechaPago' => ['nullable', 'required_with:importePagado', 'date_format:Y-m-d'],
             'empresaCodigoCliente' => ['nullable', 'string', 'max:60'],
         ]);
 
@@ -6825,23 +6848,33 @@ class VentaController extends Controller
         }
 
         $multaImporte = $validated['multaImporte'] ?? null;
-        if ($multaImporte !== null && ! $this->hasVentaMultaColumns()) {
+        $hasMultaColumns = $this->hasVentaMultaColumns();
+        if ($multaImporte !== null && ! $hasMultaColumns) {
             return response()->json([
                 'ok' => false,
                 'message' => 'La base de datos aún no tiene habilitado el campo de multa. Aplica la migración pendiente.',
             ], 409);
         }
 
+        if ($multaImporte !== null && round((float) $multaImporte, 2) > round((float) $venta->total, 2)) {
+            throw ValidationException::withMessages(['multaImporte' => 'La multa no puede superar el total de la factura.']);
+        }
+
+        $hasPaymentColumns = Schema::hasColumns('ventas', ['contrato_pago_importe', 'contrato_pago_fecha']);
+        if (! $hasPaymentColumns && isset($validated['importePagado'])) {
+            return response()->json([
+                'ok' => false,
+                'message' => 'El registro del importe y la fecha de pago aún no está habilitado en SAFE.',
+            ], 409);
+        }
+
         $currentUser = Auth::guard('api')->user() ?? $request->user();
-        $oldFinePath = $this->hasVentaMultaColumns()
-            ? trim((string) ($venta->multa_documento_path ?? ''))
-            : '';
         $newPaths = [];
         $newDocuments = [];
         $now = now();
         $noteFolderRelative = 'uploads/ventas/documentos-contrato/nota/'.$now->format('Y/m');
         $noteFolder = public_path($noteFolderRelative);
-        if (! is_dir($noteFolder) && ! mkdir($noteFolder, 0755, true) && ! is_dir($noteFolder)) {
+        if ($noteFiles && ! is_dir($noteFolder) && ! mkdir($noteFolder, 0755, true) && ! is_dir($noteFolder)) {
             throw new \RuntimeException('No se pudo crear la carpeta para guardar la nota.');
         }
 
@@ -6849,14 +6882,17 @@ class VentaController extends Controller
             foreach ($noteFiles as $noteFile) {
                 $noteExtension = $this->serviceDocumentExtension($noteFile);
                 $noteFilename = 'nota-'.$venta->id.'-'.$now->format('Ymd-His').'-'.Str::random(8).'.'.$noteExtension;
+                $originalName = $noteFile->getClientOriginalName();
+                $originalMime = $noteFile->getMimeType() ?: $noteFile->getClientMimeType() ?: 'application/octet-stream';
+                $originalSize = (int) ($noteFile->getSize() ?: 0);
                 $noteFile->move($noteFolder, $noteFilename);
                 $noteStoredPath = $noteFolder.DIRECTORY_SEPARATOR.$noteFilename;
                 $newPaths[] = $noteStoredPath;
                 $newDocuments[] = [
                     'path' => $noteFolderRelative.'/'.$noteFilename,
-                    'nombre' => $noteFile->getClientOriginalName(),
-                    'mime' => $noteFile->getMimeType() ?: $noteFile->getClientMimeType() ?: 'application/octet-stream',
-                    'size' => is_file($noteStoredPath) ? (int) filesize($noteStoredPath) : (int) ($noteFile->getSize() ?: 0),
+                    'nombre' => $originalName,
+                    'mime' => $originalMime,
+                    'size' => is_file($noteStoredPath) ? (int) filesize($noteStoredPath) : $originalSize,
                     'subidoAt' => $now->toDateTimeString(),
                 ];
             }
@@ -6868,19 +6904,7 @@ class VentaController extends Controller
             throw $exception;
         }
 
-        $documentosPrevios = array_map(static function (array $documento): array {
-            unset($documento['url']);
-            return $documento;
-        }, $this->notaFacturaDocumentosForVenta($venta));
-        $documentosNota = array_merge($documentosPrevios, $newDocuments);
-        $documentoPrincipal = $documentosNota[0] ?? $newDocuments[0];
-
         $documentFields = [
-            'nota_factura_documentos' => json_encode($documentosNota, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-            'nota_factura_pdf_path' => $documentoPrincipal['path'],
-            'nota_factura_pdf_nombre' => $documentoPrincipal['nombre'] ?? null,
-            'nota_factura_pdf_mime' => $documentoPrincipal['mime'] ?? null,
-            'nota_factura_pdf_size' => $documentoPrincipal['size'] ?? null,
             'nota_factura_numero' => trim($validated['numeroNota']),
             'nota_factura_importe' => round((float) $validated['importeNota'], 2),
             'nota_factura_fecha' => $validated['fechaNota'],
@@ -6890,7 +6914,7 @@ class VentaController extends Controller
             'nota_factura_subido_por_email' => trim((string) ($currentUser->email ?? '')) ?: null,
         ];
 
-        if ($this->hasVentaMultaColumns()) {
+        if ($hasMultaColumns) {
             $documentFields += [
                 'multa_documento_path' => null,
                 'multa_documento_nombre' => null,
@@ -6906,6 +6930,11 @@ class VentaController extends Controller
             ];
         }
 
+        if ($hasPaymentColumns && (array_key_exists('importePagado', $validated) || array_key_exists('fechaPago', $validated))) {
+            $documentFields['contrato_pago_importe'] = $validated['importePagado'] ?? null;
+            $documentFields['contrato_pago_fecha'] = $validated['fechaPago'] ?? null;
+        }
+
         if (array_key_exists('empresaCodigoCliente', $validated) && Schema::hasColumn('ventas', 'empresa_codigo_cliente')) {
             $documentFields['empresa_codigo_cliente'] = trim((string) $validated['empresaCodigoCliente']) !== ''
                 ? trim((string) $validated['empresaCodigoCliente'])
@@ -6913,7 +6942,38 @@ class VentaController extends Controller
         }
 
         try {
-            $venta->forceFill($documentFields)->save();
+            $oldFinePath = DB::transaction(function () use ($venta, $filters, $newDocuments, $documentFields, $hasMultaColumns): string {
+                $lockedVenta = $this->applyVentaFilters(
+                    Venta::query()->whereKey($venta->id)->lockForUpdate(),
+                    $filters
+                )->firstOrFail();
+
+                if (strtoupper(trim((string) ($lockedVenta->contrato_cobro_estado ?? ''))) === 'COBRADO') {
+                    abort(409, 'La factura ya fue marcada como cobrada y su nota está cerrada.');
+                }
+
+                $documentosPrevios = array_map(static function (array $documento): array {
+                    unset($documento['url']);
+
+                    return $documento;
+                }, $this->notaFacturaDocumentosForVenta($lockedVenta));
+                $documentosNota = array_merge($documentosPrevios, $newDocuments);
+                if (! $documentosNota) {
+                    throw ValidationException::withMessages(['archivoNotas' => 'Adjunta al menos un documento de respaldo para la nota.']);
+                }
+                $documentoPrincipal = $documentosNota[0];
+                $oldFinePath = $hasMultaColumns ? trim((string) ($lockedVenta->multa_documento_path ?? '')) : '';
+
+                $lockedVenta->forceFill($documentFields + [
+                    'nota_factura_documentos' => json_encode($documentosNota, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                    'nota_factura_pdf_path' => $documentoPrincipal['path'],
+                    'nota_factura_pdf_nombre' => $documentoPrincipal['nombre'] ?? null,
+                    'nota_factura_pdf_mime' => $documentoPrincipal['mime'] ?? null,
+                    'nota_factura_pdf_size' => $documentoPrincipal['size'] ?? null,
+                ])->save();
+
+                return $oldFinePath;
+            });
         } catch (\Throwable $exception) {
             foreach ($newPaths as $newPath) {
                 if (is_file($newPath)) @unlink($newPath);
@@ -6933,33 +6993,25 @@ class VentaController extends Controller
         $venta->refresh();
         $notaFactura = $this->notaFacturaPayloadForVenta($venta);
         $multaFactura = $this->multaFacturaPayloadForVenta($venta);
-        $totalFactura = round((float) ($venta->total ?? 0), 2);
-        $retencionPorcentaje = $this->retencionServiciosContratoPorcentaje($venta->razonSocial ?? '');
-        $importeRetencion = round($totalFactura * $retencionPorcentaje / 100, 2);
-        $importeMultaAplicada = round((float) ($venta->multa_importe ?? 0), 2);
-        $totalSinRetencion = round($totalFactura - $importeMultaAplicada, 2);
-        $totalConRetencion = round($totalFactura - $importeRetencion - $importeMultaAplicada, 2);
-        $diferenciaCobro = round((float) ($notaFactura['importe'] ?? 0) - $totalConRetencion, 2);
-        $coincideCobro = abs($diferenciaCobro) <= 0.01;
-        $message = $coincideCobro
-            ? 'Nota guardada. El importe coincide con el total a cobrar con retención.'
-            : 'Nota guardada. El importe no coincide con el total a cobrar con retención; revisa el cálculo antes de confirmar el cobro.';
+        $calculo = $this->calcularImportesCobroContrato($venta);
+        $totalConRetencion = $calculo['totalConRetencion'];
+        $diferenciaNota = round((float) ($notaFactura['importe'] ?? 0) - $totalConRetencion, 2);
+        $importePagado = isset($venta->contrato_pago_importe) ? (float) $venta->contrato_pago_importe : null;
+        $diferenciaPago = round($totalConRetencion - ($importePagado ?? 0.0), 2);
 
         return response()->json([
             'ok' => true,
-            'message' => $message,
+            'message' => 'Nota guardada.',
             'documentoContrato' => $notaFactura,
             'notaFactura' => $notaFactura,
             'multaFactura' => $multaFactura,
-            'calculoCobro' => [
-                'totalFactura' => $totalFactura,
-                'retencionPorcentaje' => $retencionPorcentaje,
-                'importeRetencion' => $importeRetencion,
-                'importeMulta' => $importeMultaAplicada,
-                'totalSinRetencion' => $totalSinRetencion,
-                'totalConRetencion' => $totalConRetencion,
-                'diferenciaNota' => $diferenciaCobro,
-                'coincideNota' => $coincideCobro,
+            'calculoCobro' => $calculo + [
+                'diferenciaNota' => $diferenciaNota,
+                'coincideNota' => abs($diferenciaNota) <= 0.01,
+                'importePagado' => $importePagado,
+                'fechaPago' => $venta->contrato_pago_fecha ?? null,
+                'diferenciaPago' => $diferenciaPago,
+                'coincidePago' => $importePagado !== null && $diferenciaPago === 0.0,
             ],
             'empresaCodigoCliente' => $venta->empresa_codigo_cliente ?? null,
         ]);
@@ -6974,142 +7026,119 @@ class VentaController extends Controller
             'contrato_cobro_multa_importe',
             'contrato_cobro_total',
             'contrato_cobro_importe_nota',
+            'contrato_pago_importe',
+            'contrato_pago_fecha',
             'contrato_cobrado_at',
             'contrato_cobrado_por_user_id',
             'contrato_cobrado_por_nombre',
             'contrato_cobrado_por_email',
         ];
-        if (! Schema::hasTable('servicios_contrato_clientes')
-            || ! Schema::hasTable('ventas')
-            || ! collect($requiredColumns)->every(fn ($column) => Schema::hasColumn('ventas', $column))) {
+        if (! Schema::hasTable('servicios_contrato_clientes') || ! Schema::hasColumns('ventas', $requiredColumns)) {
             return response()->json([
                 'ok' => false,
-                'message' => 'Aplica la migración de retenciones y cobro conforme antes de registrar el cobro.',
+                'message' => 'El registro de cobros de contrato aún no está habilitado en SAFE.',
             ], 409);
         }
 
         $filters = $this->requestIdentityFilters($request);
-        $venta = $this->applyVentaFilters(
-            Venta::query()->whereKey($venta->id),
-            $filters
-        )->firstOrFail();
-
-        if (! $this->isContractVenta($venta)) {
-            return response()->json([
-                'ok' => false,
-                'message' => 'Solo las facturas de servicios contrato permiten registrar este cobro.',
-            ], 422);
-        }
-
-        if (mb_strtoupper(trim((string) $venta->contrato_cobro_estado)) === 'COBRADO') {
-            return response()->json([
-                'ok' => false,
-                'message' => 'Esta factura ya está marcada como cobrada.',
-            ], 409);
-        }
-
-        $notaPath = trim((string) ($venta->nota_factura_pdf_path ?? ''));
-        $notaDocumentos = $this->notaFacturaDocumentosForVenta($venta);
-        $importeNota = $venta->nota_factura_importe;
-        if (($notaPath === '' && ! $notaDocumentos)
-            || trim((string) ($venta->nota_factura_numero ?? '')) === ''
-            || empty($venta->nota_factura_fecha)
-            || $importeNota === null) {
-            return response()->json([
-                'ok' => false,
-                'message' => 'Completa y guarda la nota de pago, con su documento, número, fecha e importe, antes de cobrar conforme.',
-            ], 422);
-        }
-
-        $porcentaje = $this->retencionServiciosContratoPorcentaje($venta->razonSocial ?? '');
-        $totalFactura = round((float) ($venta->total ?? 0), 2);
-        $importeRetencion = round($totalFactura * $porcentaje / 100, 2);
-        $importeMulta = $this->hasVentaMultaColumns()
-            ? round((float) ($venta->multa_importe ?? 0), 2)
-            : 0.0;
-        $totalSinRetencion = round($totalFactura - $importeMulta, 2);
-        $totalConRetencion = round($totalFactura - $importeRetencion - $importeMulta, 2);
-
-        if ($totalConRetencion < 0 || $totalSinRetencion < 0) {
-            return response()->json([
-                'ok' => false,
-                'message' => 'La multa supera el total de la factura; revisa los importes antes de confirmar.',
-                'calculo' => [
-                    'totalFactura' => $totalFactura,
-                    'retencionPorcentaje' => $porcentaje,
-                    'importeRetencion' => $importeRetencion,
-                    'importeMulta' => $importeMulta,
-                    'totalConRetencion' => $totalConRetencion,
-                    'totalSinRetencion' => $totalSinRetencion,
-                ],
-            ], 422);
-        }
-
-        $importeNota = round((float) $importeNota, 2);
-        if (abs($importeNota - $totalConRetencion) > 0.01) {
-            return response()->json([
-                'ok' => false,
-                'message' => 'El importe de la nota no coincide con el total a cobrar con retención. Revisa el cálculo antes de confirmar.',
-                'calculo' => [
-                    'totalFactura' => $totalFactura,
-                    'retencionPorcentaje' => $porcentaje,
-                    'importeRetencion' => $importeRetencion,
-                    'importeMulta' => $importeMulta,
-                    'totalConRetencion' => $totalConRetencion,
-                    'totalSinRetencion' => $totalSinRetencion,
-                    'importeNota' => $importeNota,
-                ],
-            ], 422);
-        }
-
         $user = Auth::guard('api')->user() ?? $request->user();
-        try {
-            DB::transaction(function () use ($venta, $filters, $porcentaje, $importeRetencion, $importeMulta, $totalConRetencion, $importeNota, $user): void {
-                $lockedVenta = $this->applyVentaFilters(
-                    Venta::query()->whereKey($venta->id)->lockForUpdate(),
-                    $filters
-                )->firstOrFail();
+        $ventaId = $venta->id;
 
-                if (mb_strtoupper(trim((string) $lockedVenta->contrato_cobro_estado)) === 'COBRADO') {
-                    throw ValidationException::withMessages([
-                        'estado' => 'Esta factura ya fue marcada como cobrada.',
-                    ]);
-                }
+        return DB::transaction(function () use ($ventaId, $filters, $user) {
+            $venta = $this->applyVentaFilters(
+                Venta::query()->whereKey($ventaId)->lockForUpdate(),
+                $filters
+            )->firstOrFail();
 
-                $lockedVenta->forceFill([
-                    'contrato_cobro_estado' => 'COBRADO',
-                    'contrato_cobro_retencion_porcentaje' => $porcentaje,
-                    'contrato_cobro_retencion_importe' => $importeRetencion,
-                    'contrato_cobro_multa_importe' => $importeMulta,
-                    'contrato_cobro_total' => $totalConRetencion,
-                    'contrato_cobro_importe_nota' => $importeNota,
-                    'contrato_cobrado_at' => now(),
-                    'contrato_cobrado_por_user_id' => $user->id ?? null,
-                    'contrato_cobrado_por_nombre' => trim((string) data_get($user, 'nombre', data_get($user, 'name', data_get($user, 'email', '')))) ?: null,
-                    'contrato_cobrado_por_email' => trim((string) ($user->email ?? '')) ?: null,
-                ])->save();
-            });
-        } catch (ValidationException $exception) {
+            if (! $this->isContractVenta($venta)) {
+                return response()->json([
+                    'ok' => false,
+                    'message' => 'Solo las facturas de servicios contrato permiten registrar este cobro.',
+                ], 422);
+            }
+
+            if (strtoupper(trim((string) $venta->contrato_cobro_estado)) === 'COBRADO') {
+                return response()->json([
+                    'ok' => false,
+                    'message' => 'Esta factura ya está marcada como cobrada.',
+                ], 409);
+            }
+
+            $importeNota = $venta->nota_factura_importe;
+            if (! $this->notaFacturaDocumentosForVenta($venta)
+                || trim((string) ($venta->nota_factura_numero ?? '')) === ''
+                || empty($venta->nota_factura_fecha)
+                || $importeNota === null) {
+                return response()->json([
+                    'ok' => false,
+                    'message' => 'Guarda la nota de cobranza con su documento, número, fecha e importe.',
+                ], 422);
+            }
+
+            if ($venta->contrato_pago_importe === null || empty($venta->contrato_pago_fecha)) {
+                return response()->json([
+                    'ok' => false,
+                    'message' => 'Registra el importe pagado y la fecha del pago antes de confirmar el cobro.',
+                ], 422);
+            }
+
+            $calculo = $this->calcularImportesCobroContrato($venta);
+            $importePagado = round((float) $venta->contrato_pago_importe, 2);
+            $diferenciaPago = round($calculo['totalConRetencion'] - $importePagado, 2);
+            $pago = [
+                'importeNota' => round((float) $importeNota, 2),
+                'importePagado' => $importePagado,
+                'fechaPago' => $venta->contrato_pago_fecha,
+                'diferenciaPago' => $diferenciaPago,
+            ];
+
+            if ($calculo['totalConRetencion'] < 0.0 || $diferenciaPago !== 0.0) {
+                return response()->json([
+                    'ok' => false,
+                    'message' => $calculo['totalConRetencion'] < 0.0
+                        ? 'La multa y la retención superan el total de la factura.'
+                        : 'El importe pagado debe coincidir con el total a cobrar.',
+                    'calculo' => $calculo + $pago,
+                ], 422);
+            }
+
+            $venta->forceFill([
+                'contrato_cobro_estado' => 'COBRADO',
+                'contrato_cobro_retencion_porcentaje' => $calculo['retencionPorcentaje'],
+                'contrato_cobro_retencion_importe' => $calculo['importeRetencion'],
+                'contrato_cobro_multa_importe' => $calculo['importeMulta'],
+                'contrato_cobro_total' => $calculo['totalConRetencion'],
+                'contrato_cobro_importe_nota' => $pago['importeNota'],
+                'contrato_cobrado_at' => now(),
+                'contrato_cobrado_por_user_id' => $user->id ?? null,
+                'contrato_cobrado_por_nombre' => trim((string) data_get($user, 'nombre', data_get($user, 'name', data_get($user, 'email', '')))) ?: null,
+                'contrato_cobrado_por_email' => trim((string) ($user->email ?? '')) ?: null,
+            ])->save();
+
             return response()->json([
-                'ok' => false,
-                'message' => 'Esta factura ya fue marcada como cobrada.',
-            ], 409);
-        }
+                'ok' => true,
+                'message' => 'Cobro conforme registrado. La factura quedó en estado COBRADO.',
+                'cobro' => ['estado' => 'COBRADO'] + $calculo + $pago,
+            ]);
+        });
+    }
 
-        return response()->json([
-            'ok' => true,
-            'message' => 'Cobro conforme registrado. La factura quedó en estado COBRADO.',
-            'cobro' => [
-                'estado' => 'COBRADO',
-                'totalFactura' => $totalFactura,
-                'retencionPorcentaje' => $porcentaje,
-                'importeRetencion' => $importeRetencion,
-                'importeMulta' => $importeMulta,
-                'totalConRetencion' => $totalConRetencion,
-                'totalSinRetencion' => $totalSinRetencion,
-                'importeNota' => $importeNota,
-            ],
-        ]);
+    private function calcularImportesCobroContrato(Venta $venta): array
+    {
+        $totalFactura = round((float) ($venta->total ?? 0), 2);
+        $importeMulta = round((float) ($venta->multa_importe ?? 0), 2);
+        $totalSinRetencion = round($totalFactura - $importeMulta, 2);
+        $retencionPorcentaje = $this->retencionServiciosContratoPorcentaje($venta->razonSocial ?? '');
+        $importeRetencion = round(max(0.0, $totalFactura) * $retencionPorcentaje / 100, 2);
+
+        return [
+            'totalFactura' => $totalFactura,
+            'importeMulta' => $importeMulta,
+            'totalSinRetencion' => $totalSinRetencion,
+            'retencionPorcentaje' => $retencionPorcentaje,
+            'importeRetencion' => $importeRetencion,
+            'totalConRetencion' => round($totalSinRetencion - $importeRetencion, 2),
+        ];
     }
 
     private function serviceDocumentExtension($file): string
