@@ -12,6 +12,10 @@ use App\Http\Controllers\VentaController;
 Route::post('login', 'UsuarioController@login')->middleware('throttle:8,1');
 Route::post('request-password-reset', [UsuarioController::class, 'requestPasswordReset'])->middleware('throttle:4,1');
 Route::post('reset-password/{token}', [UsuarioController::class, 'resetPassword'])->middleware('throttle:6,1');
+Route::get('/reportes/tesoreria/verificar/{token}', [VentaController::class, 'verificarReporteTesoreria'])
+   ->whereAlphaNumeric('token')
+   ->middleware('throttle:30,1')
+   ->name('reportes.tesoreria.verificar');
 
 Route::middleware(['jwt.auth'])->group(function () {
    Route::get('me', [UsuarioController::class, 'me']);
@@ -24,6 +28,7 @@ Route::middleware(['jwt.auth'])->group(function () {
    Route::get('/ventas/reportes/servicios', 'VentaController@reporteServicios')->middleware('permission:ventas.read');
    Route::get('/ventas/reportes/servicios/detalle', 'VentaController@reporteServicioDetalle')->middleware('permission:ventas.read');
    Route::get('/ventas/reportes/servicios-contrato', 'VentaController@reporteServiciosContrato')->middleware('permission:ventas.read');
+   Route::post('/ventas/reportes/servicios-contrato/tesoreria', [VentaController::class, 'crearReporteTesoreriaServiciosContrato'])->middleware('permission:ventas.read');
    Route::get('/ventas/reportes/servicios-contrato/detalle', 'VentaController@reporteServiciosContratoDetalle')->middleware('permission:ventas.read');
    Route::put('/ventas/reportes/servicios-contrato/retencion', 'VentaController@guardarRetencionServiciosContrato')->middleware('permission:ventas.write|ventas.contratos.cobros');
    Route::get('/ventas/reportes/resumen', 'VentaController@reporteVentas')->middleware('permission:ventas.read');

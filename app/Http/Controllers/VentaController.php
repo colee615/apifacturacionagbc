@@ -2428,6 +2428,543 @@ class VentaController extends Controller
         ]);
     }
 
+    public function crearReporteTesoreriaServiciosContrato(Request $request)
+    {
+        abort_unless(Schema::hasTable('reportes_tesoreria_cortes'), 409,
+            'Aplica la migración del registro de reportes de Tesorería antes de generar el corte.');
+
+        $validated = $request->validate([
+            'fechaInicio' => ['nullable', 'date_format:Y-m-d'],
+            'fechaFin' => ['nullable', 'date_format:Y-m-d'],
+            'buscar' => ['nullable', 'string', 'max:100'],
+            'numeroFactura' => ['nullable', 'string', 'max:40'],
+            'importeFactura' => ['nullable', 'numeric', 'min:0', 'max:9999999999.99', 'decimal:0,2'],
+            'estadoCobro' => ['nullable', 'in:TODOS,PENDIENTE,PAGO_PARCIAL,COBRADO,VENCIDO,SIN_NOTA,SIN_RESPALDO,NOTA_SIN_IMPORTE,NOTA_DIFIERE,CALCULO_DIFIERE,INCONSISTENTE'],
+            'tipoServicio' => ['nullable', 'in:TODOS,CONTRATO,ECA'],
+        ]);
+
+        $fechaInicio = $validated['fechaInicio'] ?? null;
+        $fechaFin = $validated['fechaFin'] ?? null;
+        if ($fechaInicio && $fechaFin
+            && Carbon::createFromFormat('Y-m-d', $fechaInicio)->gt(Carbon::createFromFormat('Y-m-d', $fechaFin))) {
+            throw ValidationException::withMessages([
+                'fechaFin' => 'La fecha hasta no puede ser anterior a la fecha desde.',
+            ]);
+        }
+
+        $filters = $this->resolveIdentityFilters($request, $this->validateVentaReportFilters($request));
+        $filtrosFactura = array_filter([
+            'numeroFactura' => $validated['numeroFactura'] ?? null,
+            'importeFactura' => $validated['importeFactura'] ?? null,
+        ], static fn ($value) => $value !== null && $value !== '');
+        $report = $this->buildContractCustomerReportFromVentas(
+            $this->mergedServiceReportVentaStream($filters, false, false, true, true),
+            true,
+            $filtrosFactura
+        );
+
+        $clientes = $report['clientes'] ?? [];
+        $retenciones = $this->retencionesServiciosContratoParaClientes($clientes);
+        $buscar = $this->normalizeServiceReportSearch((string) ($validated['buscar'] ?? ''));
+        $estadoFiltro = strtoupper((string) ($validated['estadoCobro'] ?? 'TODOS'));
+        $tipoFiltro = strtoupper((string) ($validated['tipoServicio'] ?? 'TODOS'));
+        $hoy = now()->startOfDay();
+        $facturas = [];
+
+        foreach ($clientes as $cliente) {
+            $razonSocial = trim((string) ($cliente['razonSocial'] ?? ''));
+            $clienteKey = $this->serviciosContratoClienteKey($razonSocial);
+            foreach (($cliente['rows'] ?? []) as $row) {
+                if (trim((string) ($row['numeroFactura'] ?? '')) === '') {
+                    continue;
+                }
+                $ventaId = (int) ($row['ventaId'] ?? 0);
+                $key = $ventaId > 0
+                    ? 'venta:'.$ventaId
+                    : 'factura:'.trim((string) ($row['numeroFactura'] ?? '')).'|'.trim((string) ($row['codigoOrden'] ?? ''));
+                if (! isset($facturas[$key])) {
+                    $cobro = is_array($row['contratoCobro'] ?? null) ? $row['contratoCobro'] : [];
+                    $totalFactura = round((float) ($row['totalFactura'] ?? 0), 2);
+                    $notas = collect($row['notasFactura'] ?? [])
+                        ->map(function ($nota) {
+                            $documentos = collect(is_array($nota['documentos'] ?? null) ? $nota['documentos'] : [])
+                                ->map(fn ($documento) => trim((string) data_get(
+                                    $documento,
+                                    'nombre',
+                                    data_get($documento, 'originalName', basename((string) data_get($documento, 'path', '')))
+                                )))
+                                ->filter()
+                                ->values()
+                                ->all();
+                            $importeNota = isset($nota['importe']) ? round((float) $nota['importe'], 2) : null;
+                            return [
+                                'numero' => trim((string) ($nota['numero'] ?? '')),
+                                'fecha' => trim((string) ($nota['fecha'] ?? '')),
+                                'fechaLimitePago' => trim((string) ($nota['fechaLimitePago'] ?? '')),
+                                'importe' => $importeNota,
+                                'multa' => round((float) ($nota['multaImporte'] ?? 0), 2),
+                                'documentos' => $documentos,
+                            ];
+                        })->values()->all();
+                    $notasSinImporte = collect($notas)->contains(fn ($nota) => $nota['importe'] === null);
+                    $importeNotasTotal = $notas && ! $notasSinImporte
+                        ? round((float) collect($notas)->sum('importe'), 2)
+                        : null;
+                    $diferenciaNotasFactura = $importeNotasTotal === null
+                        ? null
+                        : round($importeNotasTotal - $totalFactura, 2);
+                    $notasCoincidenFactura = $diferenciaNotasFactura !== null
+                        && abs($diferenciaNotasFactura) <= 0.01;
+                    $multa = round((float) (data_get($cobro, 'multaImporte') ?? data_get($row, 'multaFactura.importe', 0)), 2);
+                    $multaFactura = is_array($row['multaFactura'] ?? null) ? $row['multaFactura'] : [];
+                    $multaDetalle = array_filter([
+                        'numero' => trim((string) ($multaFactura['numero'] ?? '')),
+                        'fecha' => trim((string) ($multaFactura['fecha'] ?? '')),
+                        'documento' => trim((string) ($multaFactura['nombre'] ?? '')),
+                    ], static fn ($value) => $value !== '');
+                    $retencionPorcentaje = data_get($cobro, 'retencionPorcentaje');
+                    if ($retencionPorcentaje === null) {
+                        $retencionPorcentaje = $retenciones[$clienteKey] ?? 0.0;
+                    }
+                    $retencionPorcentaje = round((float) $retencionPorcentaje, 4);
+                    $retencion = data_get($cobro, 'retencionImporte');
+                    $retencion = $retencion === null
+                        ? round(max(0, $totalFactura) * $retencionPorcentaje / 100, 2)
+                        : round((float) $retencion, 2);
+                    $netoCalculado = round(max(0, $totalFactura - $multa - $retencion), 2);
+                    $netoGuardado = data_get($cobro, 'total');
+                    $neto = $netoGuardado === null ? $netoCalculado : round((float) $netoGuardado, 2);
+                    $calculoDifiere = $netoGuardado !== null && abs($neto - $netoCalculado) > 0.01;
+                    $pagos = is_array($cobro['pagos'] ?? null) ? $cobro['pagos'] : [];
+                    $pagado = $pagos
+                        ? round((float) collect($pagos)->sum(fn ($pago) => (float) ($pago['importePagado'] ?? 0)), 2)
+                        : round((float) ($cobro['importePagado'] ?? 0), 2);
+                    $saldo = round(max(0, $neto - $pagado), 2);
+                    $estadoCobro = strtoupper((string) ($cobro['estado'] ?? 'PENDIENTE'));
+                    $estadoCobroGuardado = $estadoCobro;
+                    if ($saldo <= 0.01 && $pagado > 0) {
+                        $estadoCobro = 'COBRADO';
+                    } elseif ($pagado > 0 && $saldo > 0.01) {
+                        $estadoCobro = 'PAGO_PARCIAL';
+                    } elseif (! in_array($estadoCobro, ['PENDIENTE', 'PAGO_PARCIAL', 'COBRADO'], true)) {
+                        $estadoCobro = 'PENDIENTE';
+                    }
+                    $estadoCobroEsperado = $saldo <= 0.01 && $pagado > 0
+                        ? 'COBRADO'
+                        : ($pagado > 0 ? 'PAGO_PARCIAL' : 'PENDIENTE');
+                    $inconsistente = $pagado > round($neto + 0.01, 2)
+                        || (in_array($estadoCobroGuardado, ['PENDIENTE', 'PAGO_PARCIAL', 'COBRADO'], true)
+                            && $estadoCobroGuardado !== $estadoCobroEsperado);
+                    if ($inconsistente) {
+                        $estadoCobro = 'INCONSISTENTE';
+                    }
+                    $fechaVencimiento = collect($notas)
+                        ->pluck('fechaLimitePago')->filter()->sort()->first();
+                    if (! $fechaVencimiento) {
+                        $primeraFechaNota = collect($notas)->pluck('fecha')->filter()->sort()->first();
+                        $fechaVencimiento = $primeraFechaNota
+                            ? Carbon::parse($primeraFechaNota)->addDays(30)->toDateString()
+                            : null;
+                    }
+                    $diasVencido = $fechaVencimiento && $saldo > 0.01
+                        ? max(0, Carbon::parse($fechaVencimiento)->startOfDay()->diffInDays($hoy, false))
+                        : 0;
+                    $facturas[$key] = [
+                        'ventaId' => $ventaId ?: null,
+                        'fechaFactura' => substr((string) ($row['fecha'] ?? ''), 0, 10),
+                        'numeroFactura' => trim((string) ($row['numeroFactura'] ?? '')) ?: 'Sin número',
+                        'codigoOrden' => trim((string) ($row['codigoOrden'] ?? '')),
+                        'cuf' => trim((string) ($row['cuf'] ?? '')),
+                        'estadoFiscal' => strtoupper(trim((string) ($row['estadoFiscal'] ?? ''))),
+                        'razonSocial' => $razonSocial ?: 'Sin razón social',
+                        'nit' => trim((string) ($row['nit'] ?? '')) ?: 'Sin NIT',
+                        'unidadCliente' => trim((string) ($row['empresaCodigoCliente'] ?? '')) ?: 'Sin unidad asignada',
+                        'tiposServicio' => [],
+                        'servicios' => [],
+                        'totalFactura' => $totalFactura,
+                        'multa' => $multa,
+                        'multaDetalle' => $multaDetalle,
+                        'retencionPorcentaje' => $retencionPorcentaje,
+                        'retencion' => $retencion,
+                        'netoCalculado' => $netoCalculado,
+                        'netoACobrar' => $neto,
+                        'calculoDifiere' => $calculoDifiere,
+                        'pagado' => $pagado,
+                        'saldoPendiente' => $saldo,
+                        'estadoCobro' => $estadoCobro,
+                        'estadoCobroGuardado' => $estadoCobroGuardado,
+                        'inconsistenteCobro' => $inconsistente,
+                        'estadoReporte' => $saldo > 0.01 && $diasVencido > 0 ? 'VENCIDO' : $estadoCobro,
+                        'fechaVencimiento' => $fechaVencimiento,
+                        'diasVencido' => $diasVencido,
+                        'tieneNota' => count($notas) > 0,
+                        'notas' => $notas,
+                        'importeNotasTotal' => $importeNotasTotal,
+                        'diferenciaNotasFactura' => $diferenciaNotasFactura,
+                        'notasCoincidenFactura' => $notasCoincidenFactura,
+                        'notasSinImporte' => $notasSinImporte,
+                        'pagos' => collect($pagos)->map(fn ($pago) => [
+                            'numero' => trim((string) ($pago['numeroPago'] ?? '')),
+                            'fecha' => trim((string) ($pago['fechaPago'] ?? '')),
+                            'importe' => round((float) ($pago['importePagado'] ?? 0), 2),
+                            'registradoAt' => trim((string) ($pago['registradoAt'] ?? '')),
+                            'registradoPorUserId' => $pago['registradoPorUserId'] ?? null,
+                        ])->values()->all(),
+                        'numeroDocumentoCobro' => trim((string) data_get($cobro, 'numeroDocumento', '')),
+                        'fechaDocumentoCobro' => trim((string) data_get($cobro, 'fechaDocumento', '')),
+                    ];
+                }
+
+                if (! empty($row['tipoServicio']) && ! in_array($row['tipoServicio'], $facturas[$key]['tiposServicio'], true)) {
+                    $facturas[$key]['tiposServicio'][] = $row['tipoServicio'];
+                }
+                if (! empty($row['servicio']) && ! in_array($row['servicio'], $facturas[$key]['servicios'], true)) {
+                    $facturas[$key]['servicios'][] = $row['servicio'];
+                }
+            }
+        }
+
+        $facturas = collect(array_values($facturas))
+            ->filter(function (array $factura) use ($buscar, $estadoFiltro, $tipoFiltro): bool {
+                if ($tipoFiltro !== 'TODOS' && ! in_array($tipoFiltro, $factura['tiposServicio'], true)) {
+                    return false;
+                }
+                if ($estadoFiltro === 'VENCIDO' && $factura['estadoReporte'] !== 'VENCIDO') {
+                    return false;
+                }
+                if ($estadoFiltro === 'SIN_NOTA' && ! empty($factura['notas'])) {
+                    return false;
+                }
+                if ($estadoFiltro === 'SIN_RESPALDO' && (empty($factura['notas'])
+                    || ! collect($factura['notas'])->contains(fn ($nota) => empty($nota['documentos'])))) {
+                    return false;
+                }
+                if ($estadoFiltro === 'NOTA_SIN_IMPORTE' && (empty($factura['notas']) || empty($factura['notasSinImporte']))) {
+                    return false;
+                }
+                if ($estadoFiltro === 'NOTA_DIFIERE' && (($factura['diferenciaNotasFactura'] ?? null) === null || ($factura['notasCoincidenFactura'] ?? false))) {
+                    return false;
+                }
+                if ($estadoFiltro === 'CALCULO_DIFIERE' && empty($factura['calculoDifiere'])) {
+                    return false;
+                }
+                if ($estadoFiltro !== 'TODOS' && $estadoFiltro !== 'VENCIDO' && $estadoFiltro !== 'SIN_NOTA' && $estadoFiltro !== 'SIN_RESPALDO' && $estadoFiltro !== 'NOTA_SIN_IMPORTE' && $estadoFiltro !== 'NOTA_DIFIERE' && $estadoFiltro !== 'CALCULO_DIFIERE' && $factura['estadoCobro'] !== $estadoFiltro) {
+                    return false;
+                }
+                if ($buscar !== '') {
+                    $notaSearch = collect($factura['notas'])->flatMap(fn ($nota) => array_merge(
+                        [(string) ($nota['numero'] ?? ''), (string) ($nota['importe'] ?? '')],
+                        (array) ($nota['documentos'] ?? [])
+                    ))->implode(' ');
+                    $pagoSearch = collect($factura['pagos'])->map(fn ($pago) => ($pago['numero'] ?? '').' '.($pago['importe'] ?? ''))->implode(' ');
+                    $texto = $this->normalizeServiceReportSearch(implode(' ', [
+                        $factura['razonSocial'], $factura['nit'], $factura['numeroFactura'],
+                        $factura['unidadCliente'], $factura['cuf'], $factura['codigoOrden'] ?? '',
+                        $factura['numeroDocumentoCobro'], $factura['multaDetalle']['numero'] ?? '',
+                        $notaSearch, $pagoSearch, implode(' ', $factura['servicios']),
+                    ]));
+                    if (! str_contains($texto, $buscar)) {
+                        return false;
+                    }
+                }
+
+                return true;
+            })
+            ->values();
+
+        $paymentUserIds = $facturas
+            ->flatMap(fn ($factura) => collect($factura['pagos'] ?? [])->pluck('registradoPorUserId'))
+            ->filter()
+            ->map(fn ($id) => (int) $id)
+            ->filter(fn ($id) => $id > 0)
+            ->unique()
+            ->values();
+        $paymentUserNames = collect();
+        if ($paymentUserIds->isNotEmpty() && Schema::hasTable('usuarios') && Schema::hasColumn('usuarios', 'id')) {
+            $userColumns = ['id'];
+            foreach (['name', 'alias'] as $column) {
+                if (Schema::hasColumn('usuarios', $column)) {
+                    $userColumns[] = $column;
+                }
+            }
+            $paymentUserNames = DB::table('usuarios')
+                ->whereIn('id', $paymentUserIds->all())
+                ->get($userColumns)
+                ->mapWithKeys(function ($user): array {
+                    $name = trim((string) ($user->name ?? ''));
+                    if ($name === '') {
+                        $name = trim((string) ($user->alias ?? ''));
+                    }
+
+                    return [(int) $user->id => $name];
+                });
+        }
+        if ($paymentUserNames->isNotEmpty()) {
+            $facturas = $facturas->map(function (array $factura) use ($paymentUserNames): array {
+                foreach ($factura['pagos'] as &$pago) {
+                    $userId = (int) ($pago['registradoPorUserId'] ?? 0);
+                    $pago['registradoPorNombre'] = $userId > 0 ? (string) ($paymentUserNames[$userId] ?? '') : '';
+                }
+                unset($pago);
+
+                return $factura;
+            })->values();
+        }
+
+        $facturas = $facturas->map(function (array $factura) use ($hoy): array {
+            $saldo = (float) $factura['saldoPendiente'];
+            if ($saldo <= 0.01) {
+                $factura['tramoAntiguedad'] = 'COBRADA';
+            } elseif (empty($factura['fechaVencimiento'])) {
+                $factura['tramoAntiguedad'] = 'SIN_FECHA';
+            } elseif ((int) $factura['diasVencido'] <= 0) {
+                $factura['tramoAntiguedad'] = 'POR_VENCER';
+            } elseif ((int) $factura['diasVencido'] <= 30) {
+                $factura['tramoAntiguedad'] = 'VENCIDO_1_30';
+            } elseif ((int) $factura['diasVencido'] <= 60) {
+                $factura['tramoAntiguedad'] = 'VENCIDO_31_60';
+            } elseif ((int) $factura['diasVencido'] <= 90) {
+                $factura['tramoAntiguedad'] = 'VENCIDO_61_90';
+            } else {
+                $factura['tramoAntiguedad'] = 'VENCIDO_MAS_90';
+            }
+
+            $factura['observaciones'] = [];
+            if (empty($factura['notas'])) {
+                $factura['observaciones'][] = 'SIN_NOTA';
+            }
+            if (! empty($factura['notas']) && collect($factura['notas'])->contains(fn ($nota) => empty($nota['documentos']))) {
+                $factura['observaciones'][] = 'SIN_RESPALDO_DOCUMENTAL';
+            }
+            if (! empty($factura['notas']) && ! empty($factura['notasSinImporte'])) {
+                $factura['observaciones'][] = 'NOTA_SIN_IMPORTE';
+            }
+            if (($factura['diferenciaNotasFactura'] ?? null) !== null && empty($factura['notasCoincidenFactura'])) {
+                $factura['observaciones'][] = 'NOTA_DIFIERE_DE_FACTURA';
+            }
+            if (! empty($factura['inconsistenteCobro'])) {
+                $factura['observaciones'][] = 'INCONSISTENCIA_DE_COBRO';
+            }
+            if (! empty($factura['calculoDifiere'])) {
+                $factura['observaciones'][] = 'CALCULO_DIFIERE';
+            }
+
+            return $factura;
+        });
+
+        $facturas = $facturas->sort(function (array $a, array $b): int {
+            $clienteA = $this->normalizeServiceReportDescription($a['razonSocial'] ?? '');
+            $clienteB = $this->normalizeServiceReportDescription($b['razonSocial'] ?? '');
+            $porCliente = strcmp($clienteA, $clienteB);
+            if ($porCliente !== 0) return $porCliente;
+
+            $subgrupoA = mb_strtoupper(($a['nit'] ?? '').'|'.($a['unidadCliente'] ?? ''));
+            $subgrupoB = mb_strtoupper(($b['nit'] ?? '').'|'.($b['unidadCliente'] ?? ''));
+            $porSubgrupo = strcmp($subgrupoA, $subgrupoB);
+            if ($porSubgrupo !== 0) return $porSubgrupo;
+
+            $porSaldo = ((float) ($b['saldoPendiente'] ?? 0)) <=> ((float) ($a['saldoPendiente'] ?? 0));
+            if ($porSaldo !== 0) return $porSaldo;
+
+            $porVencimiento = strcmp((string) ($a['fechaVencimiento'] ?? '9999-12-31'), (string) ($b['fechaVencimiento'] ?? '9999-12-31'));
+            return $porVencimiento !== 0 ? $porVencimiento : strnatcmp((string) $b['numeroFactura'], (string) $a['numeroFactura']);
+        })->values();
+
+        $tramos = [
+            'sinFecha' => ['etiqueta' => 'Saldo sin nota/fecha de vencimiento', 'facturas' => 0, 'saldo' => 0.0],
+            'porVencer' => ['etiqueta' => 'Por vencer / vigente', 'facturas' => 0, 'saldo' => 0.0],
+            'vencido1a30' => ['etiqueta' => 'Vencido 1–30 días', 'facturas' => 0, 'saldo' => 0.0],
+            'vencido31a60' => ['etiqueta' => 'Vencido 31–60 días', 'facturas' => 0, 'saldo' => 0.0],
+            'vencido61a90' => ['etiqueta' => 'Vencido 61–90 días', 'facturas' => 0, 'saldo' => 0.0],
+            'vencidoMas90' => ['etiqueta' => 'Vencido más de 90 días', 'facturas' => 0, 'saldo' => 0.0],
+        ];
+        $tramoKeys = [
+            'SIN_FECHA' => 'sinFecha', 'POR_VENCER' => 'porVencer', 'VENCIDO_1_30' => 'vencido1a30',
+            'VENCIDO_31_60' => 'vencido31a60', 'VENCIDO_61_90' => 'vencido61a90', 'VENCIDO_MAS_90' => 'vencidoMas90',
+        ];
+        foreach ($facturas as $factura) {
+            $tramo = $tramoKeys[$factura['tramoAntiguedad'] ?? ''] ?? null;
+            if (! $tramo) continue;
+            $tramos[$tramo]['facturas']++;
+            $tramos[$tramo]['saldo'] = round($tramos[$tramo]['saldo'] + (float) $factura['saldoPendiente'], 2);
+        }
+
+        $resumirFacturas = static function (Collection $rows) use ($tramoKeys): array {
+            $summary = [
+                'facturas' => $rows->count(),
+                'totalFacturado' => round((float) $rows->sum('totalFactura'), 2),
+                'totalMultas' => round((float) $rows->sum('multa'), 2),
+                'retencionCalculada' => round((float) $rows->sum('retencion'), 2),
+                'garantiaAcumulada' => round((float) $rows->where('estadoCobro', 'COBRADO')->sum('retencion'), 2),
+                'netoCalculado' => round((float) $rows->sum('netoCalculado'), 2),
+                'netoACobrar' => round((float) $rows->sum('netoACobrar'), 2),
+                // Sum absolute differences only on flagged rows; opposite errors must not cancel each other in the audit total.
+                'diferenciaNetoGuardado' => round((float) $rows
+                    ->filter(fn ($row) => ! empty($row['calculoDifiere']))
+                    ->sum(fn ($row) => abs((float) $row['netoACobrar'] - (float) $row['netoCalculado'])), 2),
+                'totalPagado' => round((float) $rows->sum('pagado'), 2),
+                'saldoPendiente' => round((float) $rows->sum('saldoPendiente'), 2),
+                'saldoVencido' => round((float) $rows->where('estadoReporte', 'VENCIDO')->sum('saldoPendiente'), 2),
+                'cantidadVencidas' => $rows->where('estadoReporte', 'VENCIDO')->count(),
+                'sinNota' => $rows->filter(fn ($row) => empty($row['notas']))->count(),
+                'sinNotaSaldo' => round((float) $rows->filter(fn ($row) => (float) $row['saldoPendiente'] > 0.01 && empty($row['notas']))->sum('saldoPendiente'), 2),
+                'facturasParaRevisar' => $rows->filter(fn ($row) => ! empty($row['observaciones']))->count(),
+                'saldoParaRevisar' => round((float) $rows->filter(fn ($row) => ! empty($row['observaciones']))->sum('saldoPendiente'), 2),
+                'inconsistenciasCobro' => $rows->where('inconsistenteCobro', true)->count(),
+                'facturasConNotasDiferentes' => $rows->filter(fn ($row) => ($row['diferenciaNotasFactura'] ?? null) !== null && empty($row['notasCoincidenFactura']))->count(),
+                'facturasConNotaSinImporte' => $rows->where('notasSinImporte', true)->count(),
+                'facturasConCalculoDiferente' => $rows->where('calculoDifiere', true)->count(),
+                'facturasSinRespaldo' => $rows->filter(fn ($row) => ! empty($row['notas'])
+                    && collect($row['notas'])->contains(fn ($nota) => empty($nota['documentos'])))->count(),
+                'saldoSinRespaldo' => round((float) $rows->filter(fn ($row) => (float) $row['saldoPendiente'] > 0.01
+                    && ! empty($row['notas'])
+                    && collect($row['notas'])->contains(fn ($nota) => empty($nota['documentos'])))->sum('saldoPendiente'), 2),
+            ];
+            foreach ($tramoKeys as $tramo => $key) {
+                $summary[$key.'Saldo'] = round((float) $rows->where('tramoAntiguedad', $tramo)->sum('saldoPendiente'), 2);
+            }
+
+            return $summary;
+        };
+
+        $clientesResumen = $facturas
+            ->groupBy(fn ($factura) => mb_strtoupper($this->normalizeServiceReportDescription($factura['razonSocial'] ?? 'SIN RAZON SOCIAL')))
+            ->map(function (Collection $filasCliente) use ($resumirFacturas): array {
+                $subgrupos = $filasCliente
+                    ->groupBy(fn ($factura) => mb_strtoupper(($factura['nit'] ?? 'SIN NIT').'|'.($factura['unidadCliente'] ?? 'Sin unidad asignada')))
+                    ->map(function (Collection $filasSubgrupo) use ($resumirFacturas): array {
+                        $primera = $filasSubgrupo->first();
+                        return array_merge([
+                            'nit' => $primera['nit'] ?? 'SIN NIT',
+                            'unidadCliente' => $primera['unidadCliente'] ?? 'Sin unidad asignada',
+                        ], $resumirFacturas($filasSubgrupo));
+                    })
+                    ->sortByDesc('saldoVencido')->values()->all();
+                $primera = $filasCliente->first();
+
+                return array_merge([
+                    'razonSocial' => $primera['razonSocial'] ?? 'Sin razón social',
+                    'nits' => $filasCliente->pluck('nit')->unique()->values()->all(),
+                    'subgrupos' => $subgrupos,
+                ], $resumirFacturas($filasCliente));
+            })
+            ->sort(function (array $a, array $b): int {
+                $porVencido = ((float) $b['saldoVencido']) <=> ((float) $a['saldoVencido']);
+                if ($porVencido !== 0) return $porVencido;
+                $porSaldo = ((float) $b['saldoPendiente']) <=> ((float) $a['saldoPendiente']);
+                return $porSaldo !== 0 ? $porSaldo : strnatcasecmp((string) $a['razonSocial'], (string) $b['razonSocial']);
+            })
+            ->values();
+
+        $summary = [
+            'facturas' => $facturas->count(),
+            'clientes' => $clientesResumen->count(),
+            'totalFacturado' => round((float) $facturas->sum('totalFactura'), 2),
+            'totalMultas' => round((float) $facturas->sum('multa'), 2),
+            'retencionCalculada' => round((float) $facturas->sum('retencion'), 2),
+            'garantiaAcumulada' => round((float) $facturas->where('estadoCobro', 'COBRADO')->sum('retencion'), 2),
+            'netoCalculado' => round((float) $facturas->sum('netoCalculado'), 2),
+            'netoACobrar' => round((float) $facturas->sum('netoACobrar'), 2),
+            // Show the gross discrepancy total so opposite-sign errors cannot hide in the global figure.
+            'diferenciaNetoGuardado' => round((float) $facturas
+                ->filter(fn ($row) => ! empty($row['calculoDifiere']))
+                ->sum(fn ($row) => abs((float) $row['netoACobrar'] - (float) $row['netoCalculado'])), 2),
+            'totalPagado' => round((float) $facturas->sum('pagado'), 2),
+            'saldoPendiente' => round((float) $facturas->sum('saldoPendiente'), 2),
+            'saldoVencido' => round((float) $facturas->where('estadoReporte', 'VENCIDO')->sum('saldoPendiente'), 2),
+            'cantidadVencidas' => $facturas->where('estadoReporte', 'VENCIDO')->count(),
+            'pendientes' => $facturas->where('estadoCobro', 'PENDIENTE')->count(),
+            'parciales' => $facturas->where('estadoCobro', 'PAGO_PARCIAL')->count(),
+            'cobradas' => $facturas->where('estadoCobro', 'COBRADO')->count(),
+            'facturasSinNota' => $facturas->filter(fn ($row) => empty($row['notas']))->count(),
+            'saldoSinNota' => round((float) $facturas->filter(fn ($row) => (float) $row['saldoPendiente'] > 0.01 && empty($row['notas']))->sum('saldoPendiente'), 2),
+            'facturasParaRevisar' => $facturas->filter(fn ($row) => ! empty($row['observaciones']))->count(),
+            'saldoParaRevisar' => round((float) $facturas->filter(fn ($row) => ! empty($row['observaciones']))->sum('saldoPendiente'), 2),
+            'inconsistenciasCobro' => $facturas->where('inconsistenteCobro', true)->count(),
+            'facturasConNotasDiferentes' => $facturas->filter(fn ($row) => ($row['diferenciaNotasFactura'] ?? null) !== null && empty($row['notasCoincidenFactura']))->count(),
+            'facturasConNotaSinImporte' => $facturas->where('notasSinImporte', true)->count(),
+            'facturasConCalculoDiferente' => $facturas->where('calculoDifiere', true)->count(),
+            'facturasSinRespaldo' => $facturas->filter(fn ($row) => ! empty($row['notas'])
+                && collect($row['notas'])->contains(fn ($nota) => empty($nota['documentos'])))->count(),
+            'saldoSinRespaldo' => round((float) $facturas->filter(fn ($row) => (float) $row['saldoPendiente'] > 0.01
+                && ! empty($row['notas'])
+                && collect($row['notas'])->contains(fn ($nota) => empty($nota['documentos'])))->sum('saldoPendiente'), 2),
+            'tramosAntiguedad' => $tramos,
+        ];
+
+        $user = Auth::guard('api')->user() ?? $request->user();
+        $generatedAt = now();
+        $generatedBy = trim((string) data_get($user, 'nombre', data_get($user, 'name', data_get($user, 'email', 'Usuario SAFE'))));
+        $token = Str::random(48);
+        $code = 'TES-'.now()->format('Ymd').'-'.Str::upper(Str::random(6));
+        $snapshot = [
+            'codigo' => $code,
+            'generadoAt' => $generatedAt->toIso8601String(),
+            'generadoPor' => $generatedBy,
+            'periodo' => ['desde' => $fechaInicio, 'hasta' => $fechaFin],
+            'filtros' => [
+                'buscar' => trim((string) ($validated['buscar'] ?? '')),
+                'numeroFactura' => trim((string) ($validated['numeroFactura'] ?? '')),
+                'importeFactura' => $validated['importeFactura'] ?? null,
+                'estadoCobro' => $estadoFiltro,
+                'tipoServicio' => $tipoFiltro,
+            ],
+            'resumen' => $summary,
+            'clientes' => $clientesResumen->all(),
+            'facturas' => $facturas->all(),
+        ];
+        $snapshotJson = json_encode($snapshot, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        $snapshotHash = hash('sha256', $snapshotJson);
+
+        DB::table('reportes_tesoreria_cortes')->insert([
+            'codigo' => $code,
+            'token_hash' => hash('sha256', $token),
+            'snapshot_hash' => $snapshotHash,
+            'snapshot_json' => $snapshotJson,
+            'generado_por_user_id' => $user->id ?? null,
+            'generado_por_nombre' => $generatedBy,
+            'generado_por_email' => trim((string) ($user->email ?? '')) ?: null,
+            'created_at' => $generatedAt,
+            'updated_at' => $generatedAt,
+        ]);
+
+        return response()->json([
+            'reporte' => $snapshot,
+            'codigo' => $code,
+            'snapshotHash' => $snapshotHash,
+            'verificationUrl' => route('reportes.tesoreria.verificar', ['token' => $token]),
+        ]);
+    }
+
+    public function verificarReporteTesoreria(string $token)
+    {
+        if (! Schema::hasTable('reportes_tesoreria_cortes')) {
+            abort(404);
+        }
+
+        $corte = DB::table('reportes_tesoreria_cortes')
+            ->where('token_hash', hash('sha256', $token))
+            ->first();
+        if (! $corte) {
+            abort(404);
+        }
+
+        $snapshotJson = (string) $corte->snapshot_json;
+        $snapshot = json_decode($snapshotJson, true);
+        $integridadValida = is_array($snapshot)
+            && hash_equals((string) $corte->snapshot_hash, hash('sha256', $snapshotJson));
+
+        return response()->view('facturacion.verificacion-tesoreria', [
+            'snapshot' => is_array($snapshot) ? $snapshot : [],
+            'codigo' => (string) $corte->codigo,
+            'snapshotHash' => (string) $corte->snapshot_hash,
+            'integridadValida' => $integridadValida,
+        ], $integridadValida ? 200 : 409)
+            ->header('Cache-Control', 'no-store, private')
+            ->header('Referrer-Policy', 'no-referrer')
+            ->header('X-Robots-Tag', 'noindex, nofollow');
+    }
+
     public function reporteServiciosContratoDetalle(Request $request)
     {
         $filters = $this->resolveIdentityFilters($request, $this->validateVentaReportFilters($request));
@@ -3610,6 +4147,8 @@ class VentaController extends Controller
                         'descripcion' => $descripcion,
                         'codigoOrden' => $venta['codigoOrden'] ?? '',
                         'codigoSeguimiento' => $venta['codigoSeguimiento'] ?? '',
+                        'cuf' => $venta['cuf'] ?? '',
+                        'estadoFiscal' => $venta['estadoFiscal'] ?? '',
                         'empresaCodigoCliente' => $empresaCodigoCliente,
                         'fecha' => $fecha,
                         'tipoLinea' => $esAjusteConciliacion ? 'conciliacion' : ($item['tipoLinea'] ?? 'servicio'),
