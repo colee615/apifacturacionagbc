@@ -1695,7 +1695,7 @@ class VentaController extends Controller
         return preg_replace('#(?<!:)//+#', '/', $url);
     }
 
-    private function bridgeCartMetaMapFromVentasRows($ventasRows, bool $includeAuditReferences = false): array
+    private function bridgeCartMetaMapFromVentasRows($ventasRows, bool $includeAuditReferences = false, bool $includeFiscalMetadata = false): array
     {
         $originTypes = ['facturacion_cart', 'facturacion_cart_remote'];
         if ($includeAuditReferences) {
@@ -1729,6 +1729,9 @@ class VentaController extends Controller
         ];
         if (Schema::hasColumn('facturacion_carts', 'qhantuy_payment_method')) {
             $columns[] = 'qhantuy_payment_method';
+        }
+        if ($includeFiscalMetadata && Schema::hasColumn('facturacion_carts', 'respuesta_emision')) {
+            $columns[] = 'respuesta_emision';
         }
 
         return DB::table('facturacion_carts')
@@ -2326,7 +2329,7 @@ class VentaController extends Controller
         Log::info('ventas.reporteServiciosContrato.start', $this->reportLogContext($request, [
             'limite' => $limite,
             'include_rows' => $includeRows,
-            'candidate_filter' => 'contract_detail_exists',
+            'candidate_filter' => 'contract_or_eca_detail_exists',
         ]));
         // Keep the initial screen light: it only needs aggregates, not every
         // invoice row. Stream records so the full history is not materialized
@@ -2377,7 +2380,7 @@ class VentaController extends Controller
                 'totalClientesSinLimite' => (int) count($report['clientes'] ?? []),
                 'totalVentasSinLimite' => (int) ($report['resumen']['cantidadVentas'] ?? 0),
                 'cantidadDetallesSinLimite' => (int) ($report['resumen']['cantidadDetalles'] ?? 0),
-                'reconciliacionMontos' => 'totalMonto incluye diferencia cabecera-detalle solo en facturas compuestas únicamente por Contratos; los campos totalMontoDetalle y totalMontoAjusteCabeceraDetalle exponen ambos importes.',
+                'reconciliacionMontos' => 'totalMonto incluye diferencia cabecera-detalle en facturas compuestas únicamente por Contratos, ECA o ambos; los campos totalMontoDetalle y totalMontoAjusteCabeceraDetalle exponen ambos importes.',
             ],
         ]);
     }
@@ -3422,16 +3425,21 @@ class VentaController extends Controller
             }
             $ventaKey = (string) ($venta['id'] ?? $venta['codigoSeguimiento'] ?? $venta['codigoOrden'] ?? uniqid('venta_', true));
             $detalleOriginal = collect($venta['detalle'] ?? []);
-            $lineasContrato = $detalleOriginal->filter(function ($item) {
+            $categoriasDetalleOriginal = $detalleOriginal->map(function ($item) {
                 $item = is_array($item) ? $item : (array) $item;
                 $descripcion = $this->normalizeServiceReportDescription(
                     $item['descripcion'] ?? $item['nombre_servicio'] ?? $item['titulo'] ?? 'SIN DETALLE'
                 );
 
-                return $this->isContractServiceDescription($descripcion);
+                return $this->tipoServicioContratoReporte($descripcion);
             });
-            $soloContratos = $detalleOriginal->isNotEmpty() && $lineasContrato->count() === $detalleOriginal->count();
-            $detalle = $soloContratos
+            $soloServiciosIncluidos = $detalleOriginal->isNotEmpty()
+                && $categoriasDetalleOriginal->filter()->count() === $detalleOriginal->count();
+            $categoriasIncluidas = $categoriasDetalleOriginal->filter()->unique()->values();
+            $tipoAjusteConciliacion = $categoriasIncluidas->count() === 1
+                ? (string) $categoriasIncluidas->first()
+                : 'MIXTO';
+            $detalle = $soloServiciosIncluidos
                 ? collect(FinancialSale::reconciledDetails($venta))
                 : $detalleOriginal;
             $razonSocial = trim((string) ($venta['razonSocial'] ?? data_get($venta, 'cliente.razonSocial', '')));
@@ -3445,7 +3453,11 @@ class VentaController extends Controller
                     $item['descripcion'] ?? $item['nombre_servicio'] ?? $item['titulo'] ?? 'SIN DETALLE'
                 );
 
-                if (! $esAjusteConciliacion && ! $this->isContractServiceDescription($descripcion)) {
+                $tipoServicio = $esAjusteConciliacion
+                    ? $tipoAjusteConciliacion
+                    : $this->tipoServicioContratoReporte($descripcion);
+
+                if ($tipoServicio === null) {
                     continue;
                 }
 
@@ -3496,7 +3508,9 @@ class VentaController extends Controller
                     $grouped[$groupKey]['nits'][$nitKey] = true;
                 }
 
-                $servicio = $esAjusteConciliacion ? 'Contratos' : $this->serviceGroupLabel($descripcion);
+                $servicio = $esAjusteConciliacion
+                    ? ($tipoServicio === 'ECA' ? 'ECA' : ($tipoServicio === 'CONTRATO' ? 'Contratos' : 'Ajuste factura'))
+                    : $this->serviceGroupLabel($descripcion);
                 $fecha = (string) ($venta['fecha'] ?? '');
 
                 if ($esAjusteConciliacion) {
@@ -3549,6 +3563,7 @@ class VentaController extends Controller
                         'nit' => $nitKey,
                         'razonSocial' => $razonSocialKey,
                         'servicio' => $servicio,
+                        'tipoServicio' => $tipoServicio,
                         'descripcion' => $descripcion,
                         'codigoOrden' => $venta['codigoOrden'] ?? '',
                         'codigoSeguimiento' => $venta['codigoSeguimiento'] ?? '',
@@ -3653,6 +3668,19 @@ class VentaController extends Controller
             || str_contains($normalized, 'servicio contrato')
             || $normalized === 'contratos'
             || $normalized === 'contrato';
+    }
+
+    private function tipoServicioContratoReporte(string $value): ?string
+    {
+        if ($this->isContractServiceDescription($value)) {
+            return 'CONTRATO';
+        }
+
+        $normalized = $this->normalizeServiceReportSearch($value);
+
+        return preg_match('/\beca\b/u', $normalized) === 1
+            ? 'ECA'
+            : null;
     }
 
     private function buildPdfRowsFromVentas(Collection $ventasRows, array $detalleVentasMap, array $numeroFacturaMap, array $numeroFacturaBridgeMap, array $bridgeCartMetaMap = []): Collection
@@ -6044,6 +6072,8 @@ class VentaController extends Controller
             'numeroFactura' => $numeroFactura,
             'origenVentaId' => (int) $cart->id,
             'origenVentaTipo' => 'facturacion_cart',
+            'cufd' => $this->serviceReportCufdFromFiscalMetadata($respuestaEmision)
+                ?: $this->serviceReportCufdFromFiscalMetadata($detalleNotificacion),
             'canal_emision' => (string) ($cart->canal_emision ?? ''),
             'metodo_pago' => (string) ($cart->metodo_pago ?? ''),
             'qhantuy_payment_method' => strtoupper((string) ($cart->qhantuy_payment_method ?? 'QRSIMPLE')),

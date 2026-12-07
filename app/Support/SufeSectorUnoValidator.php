@@ -314,6 +314,7 @@ class SufeSectorUnoValidator
             'detalle.tipoEmision' => ['required', 'string', 'in:' . implode(',', self::NOTIFICATION_TYPES)],
             'detalle.nit' => ['required', 'string'],
             'detalle.cuf' => ['required_unless:detalle.tipoEmision,ANULACION', 'nullable', 'string'],
+            'detalle.cufd' => ['nullable', 'string'],
             'detalle.nroFactura' => ['required', 'string'],
             'detalle.codigoEstadoImpuestos' => ['nullable', 'integer'],
             'detalle.urlPdf' => ['nullable', 'string'],

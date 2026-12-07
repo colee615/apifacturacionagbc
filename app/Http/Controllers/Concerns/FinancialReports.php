@@ -9,7 +9,7 @@ use Illuminate\Support\Facades\DB;
 
 trait FinancialReports
 {
-    public function financialReportRows(array $filters): \Generator
+    public function financialReportRows(array $filters, bool $includeInvoiceCufd = false): \Generator
     {
         $ownSnapshot = DB::transactionLevel() === 0 && DB::connection()->getDriverName() === 'pgsql';
         if ($ownSnapshot) {
@@ -17,7 +17,7 @@ trait FinancialReports
             DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
         }
         try {
-            foreach ($this->mergedServiceReportVentaStream($filters, true, true) as $row) {
+            foreach ($this->mergedServiceReportVentaStream($filters, true, true, false, false, $includeInvoiceCufd) as $row) {
                 $financial = FinancialSale::classify($row);
                 $row['financiero'] = $financial;
                 $row['medioPago'] = $financial['medioPago'];
@@ -43,7 +43,7 @@ trait FinancialReports
         $filters = $this->resolveIdentityFilters($request, $this->validateVentaReportFilters($request));
         $facturas = [];
 
-        foreach ($this->financialReportRows($filters) as $row) {
+        foreach ($this->financialReportRows($filters, true) as $row) {
             $sucursal = (array) ($row['sucursal'] ?? []);
             $financiero = (array) ($row['financiero'] ?? []);
 
@@ -58,6 +58,7 @@ trait FinancialReports
                 )),
                 'fecha' => trim((string) ($row['fecha'] ?? '')),
                 'numeroFactura' => trim((string) ($row['numeroFactura'] ?? $row['numero_factura'] ?? '')) ?: '-',
+                'cufd' => trim((string) ($row['cufd'] ?? '')),
                 'importe' => round((float) ($row['total'] ?? 0), 2),
                 'cajera' => trim((string) data_get($row, 'usuario.nombre', '')) ?: 'Sin usuario',
                 'medioPago' => trim((string) ($financiero['medioPago'] ?? $row['medioPago'] ?? 'SIN DATO')),

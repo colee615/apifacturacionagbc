@@ -24,7 +24,8 @@ trait StreamsServiceReports
         bool $includeAnnulled = false,
         bool $financialOnly = false,
         bool $contractsOnly = false,
-        bool $includeContractNotes = false
+        bool $includeContractNotes = false,
+        bool $includeInvoiceCufd = false
     ): \Generator
     {
         $batchSize = 3000;
@@ -39,8 +40,12 @@ trait StreamsServiceReports
         if ($contractsOnly) {
             $this->applyServiceContractVentaCandidateFilter($ventasQuery);
             if (isset($filters['importeFactura'])) {
-                $ventasQuery->where('total', $filters['importeFactura']);
-                $cartQuery?->where('total', $filters['importeFactura']);
+                // Totals may be stored as floating point values. Use a one-cent
+                // window here; the report builder confirms the rounded amount.
+                $importe = round((float) $filters['importeFactura'], 2);
+                $rangoImporte = [max(0, $importe - 0.005), $importe + 0.005];
+                $ventasQuery->whereBetween('total', $rangoImporte);
+                $cartQuery?->whereBetween('total', $rangoImporte);
             }
         }
         if (!$includeAnnulled) {
@@ -186,7 +191,7 @@ trait StreamsServiceReports
             $lastVentaCreatedAt = $useDateCursor && $lastVenta->created_at
                 ? $lastVenta->created_at->format('Y-m-d H:i:s.u')
                 : null;
-            foreach ($this->mapServiceReportVentaChunk($ventaRows, $includeAnnulled, $financialOnly, $includeContractNotes) as $payload) {
+            foreach ($this->mapServiceReportVentaChunk($ventaRows, $includeAnnulled, $financialOnly, $includeContractNotes, $includeInvoiceCufd) as $payload) {
                 yield $payload;
             }
             unset($ventaRows);
@@ -194,9 +199,9 @@ trait StreamsServiceReports
     }
 
     /**
-     * Contract reports only need records whose detail can contain a contract
-     * service. This is intentionally a broad SQL candidate filter; the exact
-     * description check remains in buildContractCustomerReportFromVentas().
+     * Contract and ECA reports only need records whose detail can contain one
+     * of those services. This is intentionally a broad SQL candidate filter;
+     * exact description checks remain in buildContractCustomerReportFromVentas().
      */
     private function applyServiceContractCartCandidateFilter($query): void
     {
@@ -231,7 +236,10 @@ trait StreamsServiceReports
                     $details->selectRaw('1')
                         ->from('detalle_ventas as contract_detail')
                         ->whereColumn('contract_detail.venta_id', 'ventas.id')
-                        ->whereRaw("lower(coalesce(contract_detail.descripcion, '')) like ?", ['%contrat%']);
+                        ->where(function ($labels): void {
+                            $labels->whereRaw("lower(coalesce(contract_detail.descripcion, '')) like ?", ['%contrat%'])
+                                ->orWhereRaw("lower(coalesce(contract_detail.descripcion, '')) like ?", ['%eca%']);
+                        });
                 });
             }
 
@@ -280,13 +288,19 @@ trait StreamsServiceReports
             }
 
             $wrapped = $grammar->wrap($alias.'.'.$column);
-            $query->orWhereRaw("lower(coalesce({$wrapped}, '')) like ?", ['%contrat%']);
+            $query->orWhere(function ($serviceLabels) use ($wrapped): void {
+                $serviceLabels->whereRaw("lower(coalesce({$wrapped}, '')) like ?", ['%contrat%'])
+                    ->orWhereRaw("lower(coalesce({$wrapped}, '')) like ?", ['%eca%']);
+            });
             $hasCandidateColumns = true;
         }
 
         if (Schema::hasColumn('facturacion_cart_items', 'resumen_origen')) {
             $wrapped = $grammar->wrap($alias.'.resumen_origen->descripcion_servicio');
-            $query->orWhereRaw("lower(coalesce({$wrapped}, '')) like ?", ['%contrat%']);
+            $query->orWhere(function ($serviceLabels) use ($wrapped): void {
+                $serviceLabels->whereRaw("lower(coalesce({$wrapped}, '')) like ?", ['%contrat%'])
+                    ->orWhereRaw("lower(coalesce({$wrapped}, '')) like ?", ['%eca%']);
+            });
             $hasCandidateColumns = true;
         }
 
@@ -358,7 +372,13 @@ trait StreamsServiceReports
         return $financialOnly ? $payloads : $this->attachServiceReportRegional($payloads);
     }
 
-    private function mapServiceReportVentaChunk(Collection $ventas, bool $includeAnnulled, bool $financialOnly = false, bool $includeNotaFactura = false): Collection
+    private function mapServiceReportVentaChunk(
+        Collection $ventas,
+        bool $includeAnnulled,
+        bool $financialOnly = false,
+        bool $includeNotaFactura = false,
+        bool $includeInvoiceCufd = false
+    ): Collection
     {
         // Keep financial summaries light, but retain the service category so
         // contract and ECA invoices are not counted as ordinary sales.
@@ -369,12 +389,14 @@ trait StreamsServiceReports
             ? ['detalle' => [], 'cart' => []]
             : $this->serviceReportDetalleMapsFromRows($ventas);
         $itemsCountMaps = $financialOnly ? ['detalle' => [], 'cart' => []] : $this->itemsCountMapsFromRows($ventas);
-        $seguimientos = $financialOnly
+        $seguimientos = $financialOnly && ! $includeInvoiceCufd
             ? $ventas->filter(fn (Venta $venta) => trim((string) ($venta->numero_factura ?? '')) === '')->pluck('codigoSeguimiento')->all()
             : $ventas->pluck('codigoSeguimiento')->all();
         if ($financialOnly) {
-            [, $numeroFacturaMap] = $this->serviceReportNotificationMaps($seguimientos);
-            $notificationsMap = [];
+            [$notificationsMap, $numeroFacturaMap] = $this->serviceReportNotificationMaps($seguimientos);
+            if (! $includeInvoiceCufd) {
+                $notificationsMap = [];
+            }
             $bridgeRowsNeedingInvoiceFallback = $ventas->filter(function (Venta $venta) use ($numeroFacturaMap): bool {
                 $tracking = trim((string) ($venta->codigoSeguimiento ?? ''));
                 return trim((string) ($venta->numero_factura ?? '')) === ''
@@ -385,15 +407,21 @@ trait StreamsServiceReports
             [$notificationsMap, $numeroFacturaMap] = $this->serviceReportNotificationMaps($seguimientos);
             $numeroFacturaBridgeMap = $this->numeroFacturaMapFromBridgeCartRows($ventas);
         }
-        $bridgeCartMetaMap = $this->bridgeCartMetaMapFromVentasRows($ventas, true);
+        $bridgeCartMetaMap = $this->bridgeCartMetaMapFromVentasRows($ventas, true, $includeInvoiceCufd);
 
-        $payloads = $ventas->map(function (Venta $venta) use ($detalleMaps, $itemsCountMaps, $notificationsMap, $numeroFacturaMap, $numeroFacturaBridgeMap, $bridgeCartMetaMap, $financialCategoryMaps, $includeAnnulled, $financialOnly, $includeNotaFactura) {
+        $payloads = $ventas->map(function (Venta $venta) use ($detalleMaps, $itemsCountMaps, $notificationsMap, $numeroFacturaMap, $numeroFacturaBridgeMap, $bridgeCartMetaMap, $financialCategoryMaps, $includeAnnulled, $financialOnly, $includeNotaFactura, $includeInvoiceCufd) {
             $ventaId = (int) $venta->id;
             $cartId = (int) ($venta->origen_venta_id ?? 0);
             $bridgeCart = in_array($venta->origen_venta_tipo, ['facturacion_cart', 'facturacion_cart_remote'], true)
                 ? ($bridgeCartMetaMap[$cartId] ?? null) : null;
             $codigoSeguimiento = trim((string) ($venta->codigoSeguimiento ?? ''));
             $notification = $codigoSeguimiento !== '' ? ($notificationsMap[$codigoSeguimiento] ?? null) : null;
+            $cufd = $includeInvoiceCufd
+                ? $this->serviceReportCufdFromFiscalMetadata($notification?->detalle ?? null)
+                : '';
+            if ($includeInvoiceCufd && $cufd === '' && $bridgeCart) {
+                $cufd = $this->serviceReportCufdFromFiscalMetadata($bridgeCart->respuesta_emision ?? null);
+            }
             $status = $financialOnly ? null : $this->protocolStatusFromVentaNotification($venta, $notification);
             $numeroFactura = trim((string) (
                 $venta->numero_factura
@@ -444,6 +472,7 @@ trait StreamsServiceReports
                 'cantidad' => max(1, $itemsCount ?: count($detalle)),
                 'total' => (float) $venta->total,
                 'cuf' => $venta->cuf,
+                'cufd' => $cufd,
                 'metodoPago' => (int) ($venta->metodoPago ?? 0),
                 'notaFactura' => $notasFactura[0] ?? null,
                 'notasFactura' => $notasFactura,
@@ -483,6 +512,38 @@ trait StreamsServiceReports
         })->values();
 
         return $financialOnly ? $payloads : $this->attachServiceReportRegional($payloads);
+    }
+
+    private function serviceReportCufdFromFiscalMetadata($metadata): string
+    {
+        if (is_string($metadata)) {
+            $decoded = json_decode($metadata, true);
+            $metadata = is_array($decoded) ? $decoded : [];
+        }
+        if (! is_array($metadata)) {
+            return '';
+        }
+
+        $findCufd = function (array $value) use (&$findCufd): string {
+            foreach ($value as $key => $item) {
+                if (strtolower((string) $key) === 'cufd' && is_scalar($item)) {
+                    $cufd = trim((string) $item);
+                    if ($cufd !== '') {
+                        return $cufd;
+                    }
+                }
+                if (is_array($item)) {
+                    $cufd = $findCufd($item);
+                    if ($cufd !== '') {
+                        return $cufd;
+                    }
+                }
+            }
+
+            return '';
+        };
+
+        return $findCufd($metadata);
     }
 
     private function serviceReportCartColumns(): array
