@@ -933,6 +933,49 @@ class VentaController extends Controller
         return false;
     }
 
+    private function isEcaVenta(Venta $venta): bool
+    {
+        $venta->loadMissing('detalleVentas');
+
+        if ($venta->detalleVentas->contains(fn ($detalle) => $this->isEcaServiceDescription((string) ($detalle->descripcion ?? '')))) {
+            return true;
+        }
+
+        $cartId = (int) ($venta->origen_venta_id ?? 0);
+        if ($cartId <= 0 || ! Schema::hasTable('facturacion_cart_items')) {
+            return false;
+        }
+
+        $columns = array_values(array_filter([
+            Schema::hasColumn('facturacion_cart_items', 'nombre_servicio') ? 'nombre_servicio' : null,
+            Schema::hasColumn('facturacion_cart_items', 'titulo') ? 'titulo' : null,
+            Schema::hasColumn('facturacion_cart_items', 'resumen_origen') ? 'resumen_origen' : null,
+        ]));
+        if ($columns === []) {
+            return false;
+        }
+
+        return DB::table('facturacion_cart_items')
+            ->where('cart_id', $cartId)
+            ->get($columns)
+            ->contains(function ($item): bool {
+                $resumen = $item->resumen_origen ?? null;
+                if (is_string($resumen)) {
+                    $resumen = json_decode($resumen, true);
+                }
+                $descripcionResumen = is_array($resumen) ? (string) data_get($resumen, 'descripcion_servicio', '') : '';
+
+                return $this->isEcaServiceDescription((string) ($item->nombre_servicio ?? ''))
+                    || $this->isEcaServiceDescription((string) ($item->titulo ?? ''))
+                    || $this->isEcaServiceDescription($descripcionResumen);
+            });
+    }
+
+    private function isServicioContratoOEcaVenta(Venta $venta): bool
+    {
+        return $this->isContractVenta($venta) || $this->isEcaVenta($venta);
+    }
+
     private function anulacionPayloadForVenta(Venta $venta): array
     {
         return [
@@ -3676,11 +3719,12 @@ class VentaController extends Controller
             return 'CONTRATO';
         }
 
-        $normalized = $this->normalizeServiceReportSearch($value);
+        return $this->isEcaServiceDescription($value) ? 'ECA' : null;
+    }
 
-        return preg_match('/\beca\b/u', $normalized) === 1
-            ? 'ECA'
-            : null;
+    private function isEcaServiceDescription(string $value): bool
+    {
+        return preg_match('/\beca\b/u', $this->normalizeServiceReportSearch($value)) === 1;
     }
 
     private function buildPdfRowsFromVentas(Collection $ventasRows, array $detalleVentasMap, array $numeroFacturaMap, array $numeroFacturaBridgeMap, array $bridgeCartMetaMap = []): Collection
@@ -7026,7 +7070,7 @@ class VentaController extends Controller
 
     private function asegurarVentaEditableParaNota(Venta $venta): void
     {
-        abort_unless($this->isContractVenta($venta), 422, 'Solo las facturas de servicios contrato permiten registrar notas.');
+        abort_unless($this->isServicioContratoOEcaVenta($venta), 422, 'Solo las facturas de servicios contrato o ECA permiten registrar notas.');
         abort_if(strtoupper(trim((string) $venta->contrato_cobro_estado)) === 'COBRADO', 409, 'Las notas de una factura cobrada quedan cerradas.');
     }
 
@@ -7036,7 +7080,7 @@ class VentaController extends Controller
             Venta::query()->whereKey($venta->id),
             $this->requestIdentityFilters($request)
         )->firstOrFail();
-        abort_unless($this->isContractVenta($venta), 404);
+        abort_unless($this->isServicioContratoOEcaVenta($venta), 404);
 
         $notas = $this->notasCobranzaGuardadas($venta);
         $indice = $this->indiceNotaCobranzaActiva($notas, $nota);
@@ -7193,7 +7237,7 @@ class VentaController extends Controller
                 Venta::query()->whereKey($venta->id)->lockForUpdate(),
                 $filters
             )->firstOrFail();
-            abort_unless($this->isContractVenta($lockedVenta), 422, 'Solo las facturas de Servicios contrato admiten documentos de cobro.');
+            abort_unless($this->isServicioContratoOEcaVenta($lockedVenta), 422, 'Solo las facturas de Servicios contrato o ECA admiten documentos de cobro.');
             abort_unless($lockedVenta->contrato_cobro_estado === 'COBRADO', 409, 'Registra el documento después de completar el cobro de la factura.');
 
             $lockedVenta->forceFill([
@@ -7251,10 +7295,10 @@ class VentaController extends Controller
                 $filters
             )->firstOrFail();
 
-            if (! $this->isContractVenta($venta)) {
+            if (! $this->isServicioContratoOEcaVenta($venta)) {
                 return response()->json([
                     'ok' => false,
-                    'message' => 'Solo las facturas de servicios contrato permiten registrar este cobro.',
+                    'message' => 'Solo las facturas de servicios contrato o ECA permiten registrar este cobro.',
                 ], 422);
             }
 
