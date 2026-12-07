@@ -2316,7 +2316,11 @@ class VentaController extends Controller
     public function reporteServiciosContrato(Request $request)
     {
         $startedAt = $this->reportStartedAt();
-        $filters = $this->resolveIdentityFilters($request, $this->validateVentaReportFilters($request));
+        $filtrosFactura = $request->validate([
+            'numeroFactura' => ['nullable', 'string', 'max:40'],
+            'importeFactura' => ['nullable', 'numeric', 'min:0', 'max:9999999999.99', 'decimal:0,2'],
+        ]);
+        $filters = $this->resolveIdentityFilters($request, $this->validateVentaReportFilters($request) + $filtrosFactura);
         $limite = max(1, min((int) ($filters['limite'] ?? 200), 1000));
         $includeRows = filter_var($request->query('includeRows', $request->input('includeRows', false)), FILTER_VALIDATE_BOOL);
         Log::info('ventas.reporteServiciosContrato.start', $this->reportLogContext($request, [
@@ -2329,7 +2333,8 @@ class VentaController extends Controller
         // in memory before aggregation.
         $report = $this->buildContractCustomerReportFromVentas(
             $this->mergedServiceReportVentaStream($filters, false, false, true, $includeRows),
-            $includeRows
+            $includeRows,
+            $filtrosFactura
         );
         $clientes = collect($report['clientes'] ?? [])
             ->map(function (array $item) use ($includeRows) {
@@ -2522,14 +2527,11 @@ class VentaController extends Controller
             'actualizado_por_nombre' => trim((string) data_get($user, 'nombre', data_get($user, 'name', data_get($user, 'email', '')))) ?: null,
             'updated_at' => $now,
         ];
-        DB::table('servicios_contrato_clientes')->updateOrInsert(
-            ['cliente_key' => $key],
-            $retencionValues + ['created_at' => $now]
+        DB::table('servicios_contrato_clientes')->upsert(
+            [$retencionValues + ['cliente_key' => $key, 'created_at' => $now]],
+            ['cliente_key'],
+            array_keys($retencionValues)
         );
-        DB::table('servicios_contrato_clientes')
-            ->where('cliente_key', $key)
-            ->whereNull('created_at')
-            ->update(['created_at' => $now]);
 
         return response()->json([
             'ok' => true,
@@ -3394,14 +3396,30 @@ class VentaController extends Controller
             ->all();
     }
 
-    private function buildContractCustomerReportFromVentas(iterable $ventas, bool $includeRows = true): array
+    private function normalizarNumeroFacturaContrato(?string $numero): string
+    {
+        $numero = mb_strtolower(trim((string) $numero));
+
+        return ctype_digit($numero) ? (ltrim($numero, '0') ?: '0') : $numero;
+    }
+
+    private function buildContractCustomerReportFromVentas(iterable $ventas, bool $includeRows = true, array $filtrosFactura = []): array
     {
         $grouped = [];
         $cantidadVentas = 0;
         $ventaKeys = [];
 
+        $numeroBuscado = $this->normalizarNumeroFacturaContrato($filtrosFactura['numeroFactura'] ?? null);
+        $importeBuscado = isset($filtrosFactura['importeFactura']) ? round((float) $filtrosFactura['importeFactura'], 2) : null;
+
         foreach ($ventas as $venta) {
             $venta = is_array($venta) ? $venta : (array) $venta;
+            if ($numeroBuscado !== '' && $this->normalizarNumeroFacturaContrato($venta['numeroFactura'] ?? null) !== $numeroBuscado) {
+                continue;
+            }
+            if ($importeBuscado !== null && (! isset($venta['total']) || round((float) $venta['total'], 2) !== $importeBuscado)) {
+                continue;
+            }
             $ventaKey = (string) ($venta['id'] ?? $venta['codigoSeguimiento'] ?? $venta['codigoOrden'] ?? uniqid('venta_', true));
             $detalleOriginal = collect($venta['detalle'] ?? []);
             $lineasContrato = $detalleOriginal->filter(function ($item) {
@@ -7075,6 +7093,8 @@ class VentaController extends Controller
             'fechaPago' => $pagos ? $venta->contrato_pago_fecha : null,
             'numeroPago' => $pagos ? $venta->contrato_pago_numero : null,
             'pagos' => $pagos,
+            'numeroDocumento' => $estado === 'COBRADO' ? ($venta->contrato_cobro_documento_numero ?? null) : null,
+            'fechaDocumento' => $estado === 'COBRADO' ? ($venta->contrato_cobro_documento_fecha ?? null) : null,
             'cobradoAt' => $venta->contrato_cobrado_at ?? null,
             'cobradoPorNombre' => $venta->contrato_cobrado_por_nombre ?? null,
             'cobradoPorEmail' => $venta->contrato_cobrado_por_email ?? null,
@@ -7125,6 +7145,40 @@ class VentaController extends Controller
         }
 
         return $campos;
+    }
+
+    public function guardarDocumentoCobroServiciosContrato(Request $request, Venta $venta)
+    {
+        abort_unless(Schema::hasColumns('ventas', ['contrato_cobro_documento_numero', 'contrato_cobro_documento_fecha']),
+            409, 'Aplica la migración de documentos de cobro para continuar.');
+
+        $documento = $request->validate([
+            'numeroDocumento' => ['required', 'string', 'max:80'],
+            'fechaDocumento' => ['nullable', 'date_format:Y-m-d'],
+        ]);
+        $filters = $this->requestIdentityFilters($request);
+
+        $venta = DB::transaction(function () use ($venta, $filters, $documento): Venta {
+            $lockedVenta = $this->applyVentaFilters(
+                Venta::query()->whereKey($venta->id)->lockForUpdate(),
+                $filters
+            )->firstOrFail();
+            abort_unless($this->isContractVenta($lockedVenta), 422, 'Solo las facturas de Servicios contrato admiten documentos de cobro.');
+            abort_unless($lockedVenta->contrato_cobro_estado === 'COBRADO', 409, 'Registra el documento después de completar el cobro de la factura.');
+
+            $lockedVenta->forceFill([
+                'contrato_cobro_documento_numero' => $documento['numeroDocumento'],
+                'contrato_cobro_documento_fecha' => $documento['fechaDocumento'] ?? null,
+            ])->save();
+
+            return $lockedVenta;
+        });
+
+        return response()->json([
+            'ok' => true,
+            'message' => 'Documento de cobro guardado.',
+            'cobro' => $this->contratoCobroPayload($venta),
+        ]);
     }
 
     public function cobrarConformeServiciosContrato(Request $request, Venta $venta)

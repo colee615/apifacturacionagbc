@@ -25,7 +25,7 @@ Route::middleware(['jwt.auth'])->group(function () {
    Route::get('/ventas/reportes/servicios/detalle', 'VentaController@reporteServicioDetalle')->middleware('permission:ventas.read');
    Route::get('/ventas/reportes/servicios-contrato', 'VentaController@reporteServiciosContrato')->middleware('permission:ventas.read');
    Route::get('/ventas/reportes/servicios-contrato/detalle', 'VentaController@reporteServiciosContratoDetalle')->middleware('permission:ventas.read');
-   Route::put('/ventas/reportes/servicios-contrato/retencion', 'VentaController@guardarRetencionServiciosContrato')->middleware('permission:ventas.write');
+   Route::put('/ventas/reportes/servicios-contrato/retencion', 'VentaController@guardarRetencionServiciosContrato')->middleware('permission:ventas.write|ventas.contratos.cobros');
    Route::get('/ventas/reportes/resumen', 'VentaController@reporteVentas')->middleware('permission:ventas.read');
    Route::get('/ventas/reportes/auditoria-financiera', 'VentaController@auditoriaFinanciera')->middleware('permission:ventas.read');
    Route::get('/ventas/reportes/trazabilidad-tarifas', 'VentaController@trazabilidadTarifas')->middleware('permission:ventas.read');
@@ -47,6 +47,7 @@ Route::middleware(['jwt.auth'])->group(function () {
    Route::get('/ventas/{venta}/notas-factura/{nota}/documentos/{documento}', 'VentaController@verDocumentoNotaFactura')
       ->whereNumber('documento')->middleware('permission:ventas.read');
    Route::post('/ventas/{venta}/cobrar-conforme', 'VentaController@cobrarConformeServiciosContrato')->middleware('permission:ventas.write|ventas.contratos.cobros');
+   Route::put('/ventas/{venta}/documento-cobro', 'VentaController@guardarDocumentoCobroServiciosContrato')->middleware('permission:ventas.write|ventas.contratos.cobros');
    Route::get('/ventas/consultar-paquete/{codigoSeguimientoPaquete}', 'VentaController@consultarPaquete')->middleware('permission:ventas.read');
    Route::get('/ventas/consultar/{codigoSeguimiento}', 'VentaController@consultarVenta')->middleware('permission:ventas.read');
    Route::get('/ventas/anulacion/guard-status', 'VentaController@anulacionGuardStatus')->middleware('permission:ventas.read');

@@ -38,6 +38,10 @@ trait StreamsServiceReports
         $ventasQuery = $this->applyVentaFilters(Venta::query(), $filters);
         if ($contractsOnly) {
             $this->applyServiceContractVentaCandidateFilter($ventasQuery);
+            if (isset($filters['importeFactura'])) {
+                $ventasQuery->where('total', $filters['importeFactura']);
+                $cartQuery?->where('total', $filters['importeFactura']);
+            }
         }
         if (!$includeAnnulled) {
             $ventasQuery->whereRaw("upper(coalesce(estado_sufe, '')) in ('PROCESADA', 'REGISTRADA_OFICIAL', 'ANULACION_SOLICITADA', 'ANULACION_OBSERVADA')");
@@ -132,6 +136,8 @@ trait StreamsServiceReports
             $includeContractNotes && Schema::hasColumn('ventas', 'contrato_pago_fecha') ? 'contrato_pago_fecha' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'contrato_pago_numero') ? 'contrato_pago_numero' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'contrato_pagos') ? 'contrato_pagos' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'contrato_cobro_documento_numero') ? 'contrato_cobro_documento_numero' : null,
+            $includeContractNotes && Schema::hasColumn('ventas', 'contrato_cobro_documento_fecha') ? 'contrato_cobro_documento_fecha' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'contrato_cobrado_at') ? 'contrato_cobrado_at' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'contrato_cobrado_por_user_id') ? 'contrato_cobrado_por_user_id' : null,
             $includeContractNotes && Schema::hasColumn('ventas', 'contrato_cobrado_por_nombre') ? 'contrato_cobrado_por_nombre' : null,
