@@ -6541,6 +6541,9 @@ class VentaController extends Controller
         if (! is_array($detalleNotificacion)) {
             $detalleNotificacion = [];
         }
+        $resolvedCuf = $this->serviceReportCufFromFiscalMetadata($respuestaEmision)
+            ?: $this->serviceReportCufFromFiscalMetadata($detalleNotificacion)
+            ?: trim((string) ($linkedVenta->cuf ?? ''));
 
         $items = collect($preloadedItems);
 
@@ -6655,6 +6658,7 @@ class VentaController extends Controller
             'numeroFactura' => $numeroFactura,
             'origenVentaId' => (int) $cart->id,
             'origenVentaTipo' => 'facturacion_cart',
+            'cuf' => $resolvedCuf !== '' ? $resolvedCuf : null,
             'cufd' => $this->serviceReportCufdFromFiscalMetadata($respuestaEmision)
                 ?: $this->serviceReportCufdFromFiscalMetadata($detalleNotificacion),
             'canal_emision' => (string) ($cart->canal_emision ?? ''),

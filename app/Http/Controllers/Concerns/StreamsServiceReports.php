@@ -25,7 +25,7 @@ trait StreamsServiceReports
         bool $financialOnly = false,
         bool $contractsOnly = false,
         bool $includeContractNotes = false,
-        bool $includeInvoiceCufd = false
+        bool $includeFiscalMetadata = false
     ): \Generator
     {
         $batchSize = 3000;
@@ -191,7 +191,7 @@ trait StreamsServiceReports
             $lastVentaCreatedAt = $useDateCursor && $lastVenta->created_at
                 ? $lastVenta->created_at->format('Y-m-d H:i:s.u')
                 : null;
-            foreach ($this->mapServiceReportVentaChunk($ventaRows, $includeAnnulled, $financialOnly, $includeContractNotes, $includeInvoiceCufd) as $payload) {
+            foreach ($this->mapServiceReportVentaChunk($ventaRows, $includeAnnulled, $financialOnly, $includeContractNotes, $includeFiscalMetadata) as $payload) {
                 yield $payload;
             }
             unset($ventaRows);
@@ -377,7 +377,7 @@ trait StreamsServiceReports
         bool $includeAnnulled,
         bool $financialOnly = false,
         bool $includeNotaFactura = false,
-        bool $includeInvoiceCufd = false
+        bool $includeFiscalMetadata = false
     ): Collection
     {
         // Keep financial summaries light, but retain the service category so
@@ -389,12 +389,12 @@ trait StreamsServiceReports
             ? ['detalle' => [], 'cart' => []]
             : $this->serviceReportDetalleMapsFromRows($ventas);
         $itemsCountMaps = $financialOnly ? ['detalle' => [], 'cart' => []] : $this->itemsCountMapsFromRows($ventas);
-        $seguimientos = $financialOnly && ! $includeInvoiceCufd
+        $seguimientos = $financialOnly && ! $includeFiscalMetadata
             ? $ventas->filter(fn (Venta $venta) => trim((string) ($venta->numero_factura ?? '')) === '')->pluck('codigoSeguimiento')->all()
             : $ventas->pluck('codigoSeguimiento')->all();
         if ($financialOnly) {
             [$notificationsMap, $numeroFacturaMap] = $this->serviceReportNotificationMaps($seguimientos);
-            if (! $includeInvoiceCufd) {
+            if (! $includeFiscalMetadata) {
                 $notificationsMap = [];
             }
             $bridgeRowsNeedingInvoiceFallback = $ventas->filter(function (Venta $venta) use ($numeroFacturaMap): bool {
@@ -407,19 +407,26 @@ trait StreamsServiceReports
             [$notificationsMap, $numeroFacturaMap] = $this->serviceReportNotificationMaps($seguimientos);
             $numeroFacturaBridgeMap = $this->numeroFacturaMapFromBridgeCartRows($ventas);
         }
-        $bridgeCartMetaMap = $this->bridgeCartMetaMapFromVentasRows($ventas, true, $includeInvoiceCufd);
+        $bridgeCartMetaMap = $this->bridgeCartMetaMapFromVentasRows($ventas, true, $includeFiscalMetadata);
 
-        $payloads = $ventas->map(function (Venta $venta) use ($detalleMaps, $itemsCountMaps, $notificationsMap, $numeroFacturaMap, $numeroFacturaBridgeMap, $bridgeCartMetaMap, $financialCategoryMaps, $includeAnnulled, $financialOnly, $includeNotaFactura, $includeInvoiceCufd) {
+        $payloads = $ventas->map(function (Venta $venta) use ($detalleMaps, $itemsCountMaps, $notificationsMap, $numeroFacturaMap, $numeroFacturaBridgeMap, $bridgeCartMetaMap, $financialCategoryMaps, $includeAnnulled, $financialOnly, $includeNotaFactura, $includeFiscalMetadata) {
             $ventaId = (int) $venta->id;
             $cartId = (int) ($venta->origen_venta_id ?? 0);
             $bridgeCart = in_array($venta->origen_venta_tipo, ['facturacion_cart', 'facturacion_cart_remote'], true)
                 ? ($bridgeCartMetaMap[$cartId] ?? null) : null;
             $codigoSeguimiento = trim((string) ($venta->codigoSeguimiento ?? ''));
             $notification = $codigoSeguimiento !== '' ? ($notificationsMap[$codigoSeguimiento] ?? null) : null;
-            $cufd = $includeInvoiceCufd
+            $cuf = trim((string) ($venta->cuf ?? ''));
+            if ($includeFiscalMetadata && $cuf === '') {
+                $cuf = $this->serviceReportCufFromFiscalMetadata($notification?->detalle ?? null);
+            }
+            if ($includeFiscalMetadata && $cuf === '' && $bridgeCart) {
+                $cuf = $this->serviceReportCufFromFiscalMetadata($bridgeCart->respuesta_emision ?? null);
+            }
+            $cufd = $includeFiscalMetadata
                 ? $this->serviceReportCufdFromFiscalMetadata($notification?->detalle ?? null)
                 : '';
-            if ($includeInvoiceCufd && $cufd === '' && $bridgeCart) {
+            if ($includeFiscalMetadata && $cufd === '' && $bridgeCart) {
                 $cufd = $this->serviceReportCufdFromFiscalMetadata($bridgeCart->respuesta_emision ?? null);
             }
             $status = $financialOnly ? null : $this->protocolStatusFromVentaNotification($venta, $notification);
@@ -471,7 +478,7 @@ trait StreamsServiceReports
                 'itemsCount' => $itemsCount,
                 'cantidad' => max(1, $itemsCount ?: count($detalle)),
                 'total' => (float) $venta->total,
-                'cuf' => $venta->cuf,
+                'cuf' => $cuf,
                 'cufd' => $cufd,
                 'metodoPago' => (int) ($venta->metodoPago ?? 0),
                 'notaFactura' => $notasFactura[0] ?? null,
@@ -512,6 +519,38 @@ trait StreamsServiceReports
         })->values();
 
         return $financialOnly ? $payloads : $this->attachServiceReportRegional($payloads);
+    }
+
+    private function serviceReportCufFromFiscalMetadata($metadata): string
+    {
+        if (is_string($metadata)) {
+            $decoded = json_decode($metadata, true);
+            $metadata = is_array($decoded) ? $decoded : [];
+        }
+        if (! is_array($metadata)) {
+            return '';
+        }
+
+        $findCuf = function (array $value) use (&$findCuf): string {
+            foreach ($value as $key => $item) {
+                if (strtolower((string) $key) === 'cuf' && is_scalar($item)) {
+                    $cuf = trim((string) $item);
+                    if ($cuf !== '') {
+                        return $cuf;
+                    }
+                }
+                if (is_array($item)) {
+                    $cuf = $findCuf($item);
+                    if ($cuf !== '') {
+                        return $cuf;
+                    }
+                }
+            }
+
+            return '';
+        };
+
+        return $findCuf($metadata);
     }
 
     private function serviceReportCufdFromFiscalMetadata($metadata): string
