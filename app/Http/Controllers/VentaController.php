@@ -2019,7 +2019,6 @@ class VentaController extends Controller
             'origen_usuario_carnets.*' => ['nullable', 'string', 'max:40', 'distinct'],
             'estado_sufe' => ['nullable', 'string', 'max:50'],
             'q' => ['nullable', 'string', 'max:100'],
-            'limite' => ['nullable', 'integer', 'min:1', 'max:5000'],
         ]);
         $filters = $this->normalizeVentaReportPeriodFilters($validated);
         $filters['origen_usuario_ids'] = array_values(array_unique(array_filter(array_map(
@@ -2033,13 +2032,9 @@ class VentaController extends Controller
             ))));
         }
 
-        $limit = min(5000, max(1, (int) ($validated['limite'] ?? 500)));
         $detail = [];
         foreach ($this->financialReportRows($filters) as $row) {
             $detail[] = $row;
-            if (count($detail) >= $limit) {
-                break;
-            }
         }
 
         // Fiscal rows linked to a facturation cart are initially streamed from
@@ -2066,10 +2061,13 @@ class VentaController extends Controller
                 ->values();
 
             if ($cartIds->isNotEmpty()) {
-                $cartRows = DB::table('facturacion_carts')
-                    ->whereIn('id', $cartIds->all())
-                    ->get(['id']);
-                $itemsByCart = $this->serviceReportCartItemsMapFromRows($cartRows);
+                $itemsByCart = [];
+                foreach ($cartIds->chunk(1000) as $cartIdChunk) {
+                    $cartRows = DB::table('facturacion_carts')
+                        ->whereIn('id', $cartIdChunk->all())
+                        ->get(['id']);
+                    $itemsByCart += $this->serviceReportCartItemsMapFromRows($cartRows);
+                }
 
                 $detail = array_map(function (array $row) use ($itemsByCart): array {
                     $cartId = (int) (
@@ -2097,11 +2095,12 @@ class VentaController extends Controller
         );
 
         return response()->json([
-            'filters' => array_merge($responseFilters, ['limite' => $limit]),
+            'filters' => $responseFilters,
             'detalle' => $detail,
             'meta' => [
-                'detalleLimitado' => count($detail) >= $limit,
-                'limite' => $limit,
+                'detalleLimitado' => false,
+                'limite' => null,
+                'totalFilas' => count($detail),
                 'alcance' => 'Ventas de los cajeros cuyas identidades fueron enviadas, incluidas las identidades históricas de correo, alias y carnet.',
             ],
         ]);
