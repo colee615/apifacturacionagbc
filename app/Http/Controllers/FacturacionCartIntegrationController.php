@@ -1503,10 +1503,17 @@ class FacturacionCartIntegrationController extends Controller
                 ->where('id', $cartId)
                 ->where('origen_usuario_id', $userId)
                 ->where('canal_emision', 'factura_electronica')
+                ->where('estado', 'borrador')
                 ->whereRaw("upper(coalesce(estado_emision, '')) = 'EMISION_INCIERTA'")
-                ->whereRaw("lower(coalesce(metodo_pago, '')) = 'qr'")
                 ->whereRaw("lower(coalesce(estado_pago, '')) = 'pagado'")
-                ->whereNotNull('qr_transaction_id')
+                ->where(function ($payment) {
+                    $payment->whereRaw("lower(coalesce(metodo_pago, '')) = 'efectivo'")
+                        ->orWhere(function ($qr) {
+                            $qr->whereRaw("lower(coalesce(metodo_pago, '')) = 'qr'")
+                                ->whereNotNull('qr_transaction_id')
+                                ->where('qr_transaction_id', '<>', '');
+                        });
+                })
                 ->whereNotNull('codigo_orden')
                 ->where('codigo_orden', '<>', '')
                 ->first();
@@ -1514,34 +1521,41 @@ class FacturacionCartIntegrationController extends Controller
             if (!$retryCart) {
                 return response()->json([
                     'ok' => false,
-                    'message' => 'El reintento solo está disponible para una venta QR pagada que sigue en emisión incierta.',
+                    'message' => 'La reemisión solo está disponible para una venta en efectivo o QR, pagada y en emisión incierta.',
                 ], 409);
             }
 
-            $paymentMethod = strtoupper(trim((string) ($retryCart->qhantuy_payment_method ?? 'QRSIMPLE')));
-            if (!in_array($paymentMethod, ['QRSIMPLE', 'T2P'], true)) {
-                return response()->json(['ok' => false, 'message' => 'No se pudo verificar el medio de pago registrado.'], 409);
+            $cartPaymentMethod = strtolower(trim((string) $retryCart->metodo_pago));
+            if (!in_array($cartPaymentMethod, ['efectivo', 'qr'], true)) {
+                return response()->json(['ok' => false, 'message' => 'El medio de pago no permite reemitir esta factura.'], 409);
             }
 
-            $paymentQuery = DB::table('qhantuy_qr_payments')
-                ->where('internal_code', $retryCart->codigo_orden)
-                ->where('transaction_id', (int) $retryCart->qr_transaction_id)
-                ->where('payment_status', 'success')
-                ->where('payment_method', $paymentMethod)
-                ->where('checkout_amount', round((float) $retryCart->total, 2))
-                ->where('checkout_currency', 'BOB');
-            if ($paymentMethod === 'T2P') {
-                $paymentQuery->where('qhantuy_cart_id', $cartId);
-            } else {
-                $paymentQuery->where(function ($query) use ($cartId) {
-                    $query->whereNull('qhantuy_cart_id')->orWhere('qhantuy_cart_id', $cartId);
-                });
-            }
-            if (!$paymentQuery->exists()) {
-                return response()->json([
-                    'ok' => false,
-                    'message' => 'El pago no tiene una confirmación coincidente con esta orden, monto y transacción. No se reintentó la factura.',
-                ], 409);
+            if ($cartPaymentMethod === 'qr') {
+                $paymentMethod = strtoupper(trim((string) ($retryCart->qhantuy_payment_method ?? 'QRSIMPLE')));
+                if (!in_array($paymentMethod, ['QRSIMPLE', 'T2P'], true)) {
+                    return response()->json(['ok' => false, 'message' => 'No se pudo verificar el medio de pago QR registrado.'], 409);
+                }
+
+                $paymentQuery = DB::table('qhantuy_qr_payments')
+                    ->where('internal_code', $retryCart->codigo_orden)
+                    ->where('transaction_id', (int) $retryCart->qr_transaction_id)
+                    ->where('payment_status', 'success')
+                    ->where('payment_method', $paymentMethod)
+                    ->where('checkout_amount', round((float) $retryCart->total, 2))
+                    ->where('checkout_currency', 'BOB');
+                if ($paymentMethod === 'T2P') {
+                    $paymentQuery->where('qhantuy_cart_id', $cartId);
+                } else {
+                    $paymentQuery->where(function ($query) use ($cartId) {
+                        $query->whereNull('qhantuy_cart_id')->orWhere('qhantuy_cart_id', $cartId);
+                    });
+                }
+                if (!$paymentQuery->exists()) {
+                    return response()->json([
+                        'ok' => false,
+                        'message' => 'El pago QR no coincide con la orden, monto y transacción registrados. No se reemitió la factura.',
+                    ], 409);
+                }
             }
 
             $order = trim((string) $retryCart->codigo_orden);
@@ -1555,7 +1569,7 @@ class FacturacionCartIntegrationController extends Controller
             if ($hasPriorSale) {
                 return response()->json([
                     'ok' => false,
-                    'message' => 'Esta orden ya tiene un registro de factura local. Se requiere conciliarlo antes de emitir otra.',
+                    'message' => 'Esta orden ya tiene un registro de factura local. Se requiere conciliarlo antes de reemitir.',
                 ], 409);
             }
 
@@ -1596,6 +1610,13 @@ class FacturacionCartIntegrationController extends Controller
                     'status_code' => 503,
                 ], 503);
             }
+
+            Log::info('FacturacionCart reemision incierta autorizada tras confirmar orden ausente en SEFE.', [
+                'user_id' => $userId,
+                'cart_id' => $cartId,
+                'codigo_orden' => $order,
+                'metodo_pago' => $cartPaymentMethod,
+            ]);
         }
 
         $cartQuery = DB::table('facturacion_carts')
@@ -1603,10 +1624,17 @@ class FacturacionCartIntegrationController extends Controller
         if ($retryUncertainFiscalOrder) {
             $cartQuery->where('id', $cartId)
                 ->where('canal_emision', 'factura_electronica')
+                ->where('estado', 'borrador')
                 ->whereRaw("upper(coalesce(estado_emision, '')) = 'EMISION_INCIERTA'")
-                ->whereRaw("lower(coalesce(metodo_pago, '')) = 'qr'")
                 ->whereRaw("lower(coalesce(estado_pago, '')) = 'pagado'")
-                ->whereNotNull('qr_transaction_id');
+                ->where(function ($payment) {
+                    $payment->whereRaw("lower(coalesce(metodo_pago, '')) = 'efectivo'")
+                        ->orWhere(function ($qr) {
+                            $qr->whereRaw("lower(coalesce(metodo_pago, '')) = 'qr'")
+                                ->whereNotNull('qr_transaction_id')
+                                ->where('qr_transaction_id', '<>', '');
+                        });
+                });
         } else {
             $cartQuery->whereRaw("upper(coalesce(estado_emision, '')) not in ('EMITIENDO','EMISION_INCIERTA','PENDIENTE')");
         }
@@ -4115,9 +4143,15 @@ class FacturacionCartIntegrationController extends Controller
                 'can_consult' => $canConsult,
                 'can_retry_uncertain_invoice' => $estadoEmision === 'EMISION_INCIERTA'
                     && $canal === 'factura_electronica'
-                    && strtolower(trim((string) ($cart->metodo_pago ?? ''))) === 'qr'
                     && $estadoPago === 'pagado'
-                    && (int) ($cart->qr_transaction_id ?? 0) > 0,
+                    && ($cart->estado ?? null) === 'borrador'
+                    && (
+                        strtolower(trim((string) ($cart->metodo_pago ?? ''))) === 'efectivo'
+                        || (
+                            strtolower(trim((string) ($cart->metodo_pago ?? ''))) === 'qr'
+                            && (int) ($cart->qr_transaction_id ?? 0) > 0
+                        )
+                    ),
                 'cuf' => $cuf !== '' ? $cuf : null,
             ]);
         }
