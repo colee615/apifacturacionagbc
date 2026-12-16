@@ -15,6 +15,12 @@ class DireccionComercialFacturacion
         return preg_replace('/^SRVE-\d+-/', '', strtoupper(trim((string) $value))) ?? '';
     }
 
+    private function codigosUnicos(array $codes): Collection
+    {
+        // Los ceros iniciales forman parte del código de seguimiento.
+        return collect($codes)->map(fn ($code) => self::codigo($code))->uniqueStrict()->values();
+    }
+
     private function codigoSql(): string
     {
         return "regexp_replace(upper(trim(d.codigo)), '^SRVE-[0-9]+-', '')";
@@ -52,7 +58,7 @@ class DireccionComercialFacturacion
 
     public function consultar(array $codes): array
     {
-        $codes = collect($codes)->map(fn ($code) => self::codigo($code))->unique()->values();
+        $codes = $this->codigosUnicos($codes);
         $matches = DB::table('detalle_ventas as d')->whereIn(DB::raw($this->codigoSql()), $codes)
             ->selectRaw($this->codigoSql().' as codigo, d.venta_id')->distinct()->limit(10001)->get();
         if ($matches->count() > 10000) {
@@ -67,7 +73,7 @@ class DireccionComercialFacturacion
         ])->keyBy('id');
         $lines = $saleIds->isEmpty() ? collect() : DB::table('detalle_ventas')->whereIn('venta_id', $saleIds)
             ->get(['venta_id', 'codigo', 'descripcion', 'precio', 'cantidad'])->groupBy('venta_id');
-        $tracking = $sales->pluck('codigoSeguimiento')->filter()->unique()->values();
+        $tracking = $sales->pluck('codigoSeguimiento')->filter(fn ($code) => $code !== null && trim((string) $code) !== '')->uniqueStrict()->values();
         $carts = $tracking->isEmpty() ? collect() : DB::table('facturacion_carts')
             ->where(function ($q) use ($tracking): void {
                 $q->whereIn('codigo_seguimiento', $tracking)->orWhereIn('codigo_seguimiento_fiscal', $tracking);

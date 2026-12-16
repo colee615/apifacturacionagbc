@@ -33,6 +33,13 @@ class DireccionComercialLecturaTest extends TestCase
         $this->assertFalse($store->fetch($sale));
     }
 
+    public function test_tracking_codes_preserve_leading_zeroes(): void
+    {
+        $service = new DireccionComercialFacturacion();
+        $method = new \ReflectionMethod($service, 'codigosUnicos');
+        $this->assertSame(['012345', '12345'], $method->invoke($service, ['012345', '12345', '012345'])->all());
+    }
+
     public function test_explicit_net_requires_matching_tax_and_invoice_total(): void
     {
         $service = new DireccionComercialFacturacion();
