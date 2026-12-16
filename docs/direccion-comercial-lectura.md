@@ -9,6 +9,12 @@ Ambas rutas exigen Authorization: Bearer con DIRECCION_COMERCIAL_API_TOKEN. Si n
 
 Las consultas no llaman a la ruta antigua que sincroniza ventas. En PostgreSQL se ejecutan en transacciones de solo lectura. La API utiliza ventas, detalle_ventas, facturacion_carts y pagos QR registrados. Los pagos contractuales se consideran solo cuando hay evidencia compatible con el total. La identificación fiscal y la fecha requieren respaldo verificable. El importe corresponde al valor facturado por guía sin deducciones adicionales. Los casos sin evidencia quedan nulos. Las guías repetidas o con varias facturas candidatas se marcan ambiguas.
 
+## Conciliación mensual
+
+GET /api/direccion-comercial/facturas?desde=AAAA-MM-DD&hasta=AAAA-MM-DD acepta un intervalo inclusivo dentro de un mes. Usa el mismo token y la misma fuente del informe de servicios. Devuelve los documentos del intervalo sin tope de filas, la fecha inicial de ventas con CUF y los totales de control en centavos. El cliente verifica la versión, las fechas, la cantidad de movimientos y el detalle. La clave de comparación de una factura es el hash de su CUF normalizado. Los registros sin CUF tienen una clave de referencia y quedan fuera del ingreso verificado.
+
+El estado vigente requiere número, CUF, respaldo fiscal activo y detalle coincidente. Las diferencias de cabecera, reversiones, devoluciones potenciales y conflictos de anulación permanecen en revisión. No se debe sumar una cabecera a sus líneas ni añadir los importes de la consulta por guía al total mensual.
+
 ## Evidencia fiscal histórica
 
 Parte del histórico solo conserva el total y no el detalle fiscal. Un comando opcional consulta el servicio SEFE configurado en AGETIC_BASE_URL y AGETIC_TOKEN, verifica número, CUF, moneda e importe y guarda exclusivamente los campos necesarios en caché de archivos. No sincroniza ni modifica las ventas. Comprobar que el entorno fiscal sea el correcto y contar con autorización para las consultas externas.
