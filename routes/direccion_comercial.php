@@ -1,0 +1,10 @@
+<?php
+
+use App\Http\Controllers\DireccionComercialFacturacionController;
+use App\Http\Middleware\AuthenticateDireccionComercial;
+use Illuminate\Support\Facades\Route;
+
+Route::middleware(AuthenticateDireccionComercial::class)->group(function (): void {
+    Route::post('/consultar', [DireccionComercialFacturacionController::class, 'consultar']);
+    Route::get('/codigos', [DireccionComercialFacturacionController::class, 'codigos']);
+});

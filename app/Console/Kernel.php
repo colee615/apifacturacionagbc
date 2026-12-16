@@ -15,6 +15,9 @@ class Kernel extends ConsoleKernel
      */
     protected function schedule(Schedule $schedule)
     {
+        if (config('direccion_comercial.fiscal_schedule')) {
+            $schedule->command('direccion-comercial:completar-fiscal --limite=20')->everyFiveMinutes();
+        }
         $schedule->command('facturas:recuperar-inciertas')->everyMinute()->withoutOverlapping(10)->runInBackground();
         $schedule->command('facturas:consolidar-tarjetas')->everyMinute()->withoutOverlapping(10)->runInBackground();
     }

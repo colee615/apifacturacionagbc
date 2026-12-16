@@ -39,6 +39,10 @@ class RouteServiceProvider extends ServiceProvider
       $this->configureRateLimiting();
 
       $this->routes(function () {
+         // Esta integración solo lee datos y no usa el limitador respaldado por la base.
+         Route::prefix('api/direccion-comercial')
+            ->group(base_path('routes/direccion_comercial.php'));
+
          Route::prefix('api')
             ->middleware('api')
             ->namespace($this->namespace)
