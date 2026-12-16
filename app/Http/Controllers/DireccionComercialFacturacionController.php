@@ -23,6 +23,20 @@ class DireccionComercialFacturacionController extends Controller
             ->header('Cache-Control', 'private, no-store');
     }
 
+    public function facturas(Request $request, \App\Services\DireccionComercialLibro $libro): JsonResponse
+    {
+        $data = $request->validate([
+            'desde' => ['required', 'date_format:Y-m-d'],
+            'hasta' => ['required', 'date_format:Y-m-d', 'after_or_equal:desde'],
+        ]);
+        if (substr($data['desde'], 0, 7) !== substr($data['hasta'], 0, 7)) {
+            throw ValidationException::withMessages(['hasta' => 'Consulte un mes calendario por solicitud.']);
+        }
+        $result = $this->readOnly(fn () => $libro->leer($data['desde'], $data['hasta']));
+
+        return response()->json(['ok' => true] + $result)->header('Cache-Control', 'private, no-store');
+    }
+
     public function codigos(Request $request, DireccionComercialFacturacion $service): JsonResponse
     {
         $data = $request->validate([

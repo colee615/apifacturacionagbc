@@ -43,13 +43,9 @@ class DireccionComercialEvidenciaFiscal
             || abs((float) $header['montoTotalMoneda'] - (float) $sale->total) > .01) return false;
 
         $allowed = ['numeroFactura','cuf','fechaEmision','codigoMoneda','montoTotalMoneda','codigoDocumentoSector',
-            'codigoExcepcion','montoGiftCard','montoTasa','montoTotalSujetoIva','descuentoAdicional','montoIva',
-            'importeIva','iva','totalPrecioNeto','codigoTipoDocumentoIdentidad','numeroDocumento','nombreRazonSocial','complemento'];
-        $details = data_get($data, 'detalleFactura.detalle', []);
-        $details = is_array($details) ? array_values(array_map(fn ($line) =>
-            is_array($line) ? array_intersect_key($line, array_flip(['codigoProducto','subTotal'])) : [], $details)) : [];
+            'codigoExcepcion','codigoTipoDocumentoIdentidad','numeroDocumento','nombreRazonSocial','complemento'];
         Cache::store('file')->put($this->key($sale), [
-            'cabecera' => array_intersect_key($header, array_flip($allowed)), 'detalle' => $details,
+            'cabecera' => array_intersect_key($header, array_flip($allowed)),
         ], now()->addDays(90));
         return true;
     }

@@ -40,13 +40,22 @@ class DireccionComercialLecturaTest extends TestCase
         $this->assertSame(['012345', '12345'], $method->invoke($service, ['012345', '12345', '012345'])->all());
     }
 
-    public function test_explicit_net_requires_matching_tax_and_invoice_total(): void
+    public function test_commercial_totals_use_the_invoiced_amount_for_each_guide(): void
     {
+        config(['cache.stores.file'=>['driver'=>'array']]);
         $service = new DireccionComercialFacturacion();
-        $method = new \ReflectionMethod($service, 'neto');
-        $header = ['totalPrecioNeto'=>100, 'iva'=>13];
-        $this->assertSame(100.0, $method->invoke($service, $header, [], 'ABC', 113, 113));
-        $this->assertNull($method->invoke($service, $header, [], 'ABC', 120, 120));
-        $this->assertNull($method->invoke($service, $header, [], 'ABC', 113, 50));
+        $method = new \ReflectionMethod($service, 'factura');
+        $sale = (object) ['id'=>8,'codigoSeguimiento'=>'TRACK','cuf'=>'CUF','numero_factura'=>'42',
+            'total'=>100,'contrato_cobro_estado'=>null];
+        $cart = (object) ['id'=>1,'emitido_en'=>'2026-12-05','respuesta_emision'=>json_encode([
+            'consultaSefe'=>['detalleFactura'=>['cabecera'=>['numeroFactura'=>'42','cuf'=>'CUF',
+                'codigoMoneda'=>1,'montoTotalMoneda'=>100,'totalPrecioNeto'=>87,'iva'=>13]]],
+        ])];
+        $fact = $method->invoke($service, 'ABC', $sale, 100.0, $cart, collect());
+        $this->assertSame(100.0, $fact['importe_facturado']);
+        $this->assertArrayNotHasKey('neto_sin_iva', $fact);
+        $line = $method->invoke($service, 'ABC', $sale, 40.0, null, collect());
+        $this->assertSame(40.0, $line['importe_facturado']);
+        $this->assertNull($line['cobro_venta']);
     }
 }

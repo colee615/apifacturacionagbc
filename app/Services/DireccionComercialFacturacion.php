@@ -124,11 +124,9 @@ class DireccionComercialFacturacion
     {
         $payload = $cart ? json_decode((string) $cart->respuesta_emision, true) : [];
         $header = data_get($payload, 'consultaSefe.detalleFactura.cabecera', []);
-        $lines = data_get($payload, 'consultaSefe.detalleFactura.detalle', []);
         $cached = app(DireccionComercialEvidenciaFiscal::class)->get($sale);
         if ($cached) {
             $header = $cached['cabecera'] ?? $header;
-            $lines = $cached['detalle'] ?? $lines;
         }
         $total = round((float) $sale->total, 2);
         $verified = is_array($header) && (string) ($header['numeroFactura'] ?? '') === (string) $sale->numero_factura
@@ -139,7 +137,6 @@ class DireccionComercialFacturacion
         $fiscalDate = $verified ? $this->fecha($header['fechaEmision'] ?? null) : null;
         $date = $cartDate && $fiscalDate && abs(strtotime($cartDate) - strtotime($fiscalDate)) > 86400
             ? null : ($fiscalDate ?? $cartDate);
-        $net = $verified ? $this->neto($header, is_array($lines) ? $lines : [], $code, $total, $amount) : null;
         $identity = $verified && array_key_exists('codigoExcepcion', $header)
             && in_array($header['codigoExcepcion'], [null, '', 0, '0'], true)
             && in_array((string) ($header['codigoTipoDocumentoIdentidad'] ?? ''), ['1','2','3','4','5'], true)
@@ -173,7 +170,7 @@ class DireccionComercialFacturacion
         return [
             'codigo' => $code, 'estado' => 'verificada', 'venta_id' => (string) $sale->id,
             'numero_factura' => (string) $sale->numero_factura, 'cuf' => $sale->cuf,
-            'fecha_factura' => $date, 'importe_facturado' => round($amount, 2), 'neto_sin_iva' => $net,
+            'fecha_factura' => $date, 'importe_facturado' => round($amount, 2),
             'total_venta' => $total, 'cobro_venta' => $paid, 'fecha_cobro' => $paidAt,
             'cliente_fiscal_tipo' => $identity ? (string) $header['codigoTipoDocumentoIdentidad'] : null,
             'cliente_fiscal_documento' => $identity ? trim((string) $header['numeroDocumento']) : null,
@@ -187,48 +184,5 @@ class DireccionComercialFacturacion
         if (! preg_match('/^(\d{4})-(\d{2})-(\d{2})/', (string) $value, $m)
             || ! checkdate((int) $m[2], (int) $m[3], (int) $m[1])) return null;
         return substr((string) $value, 0, 10);
-    }
-
-    private function neto(array $h, array $lines, string $code, float $total, float $amount): ?float
-    {
-        if (abs($total - $amount) <= .01) {
-            if (is_numeric($h['totalPrecioNeto'] ?? null) && is_numeric($h['iva'] ?? null)) {
-                $net = (float) $h['totalPrecioNeto'];
-                $tax = (float) $h['iva'];
-                if ($net >= 0 && $tax >= 0 && abs($net + $tax - $total) <= .01) return round($net, 2);
-                return null;
-            }
-            foreach (['montoIva', 'importeIva'] as $key) {
-                if (isset($h[$key]) && is_numeric($h[$key]) && $h[$key] >= 0 && $h[$key] <= $total)
-                    return round($total - (float) $h[$key], 2);
-            }
-        }
-        $until = config('direccion_comercial.iva_incluido_hasta');
-        $date = $this->fecha($h['fechaEmision'] ?? null);
-        if (! $until || ! $date || $date > $until || (string) ($h['codigoDocumentoSector'] ?? '') !== '1'
-            || ! array_key_exists('codigoExcepcion', $h) || ! in_array($h['codigoExcepcion'], [null,'',0,'0',1,'1'], true)
-            || ! array_key_exists('montoGiftCard', $h) || (float) $h['montoGiftCard'] !== 0.0
-            || (float) ($h['montoTasa'] ?? 0) !== 0.0 || ! is_numeric($h['montoTotalSujetoIva'] ?? null)
-            || abs((float) $h['montoTotalSujetoIva'] - $total) > .01) return null;
-        $invoiceNet = round($total - round($total * .13, 2), 2);
-        if (abs($total - $amount) <= .01) return $invoiceNet;
-        if (! array_key_exists('descuentoAdicional', $h) || (float) $h['descuentoAdicional'] !== 0.0 || ! $lines) return null;
-        $sum = $matched = $tax = 0;
-        $items = [];
-        foreach (array_values($lines) as $index => $line) {
-            if (! is_numeric($line['subTotal'] ?? null) || (float) $line['subTotal'] < 0) return null;
-            $cents = (int) round((float) $line['subTotal'] * 100);
-            $match = self::codigo($line['codigoProducto'] ?? '') === $code;
-            $part = intdiv($cents * 13, 100);
-            $items[] = ['cents'=>$cents, 'tax'=>$part, 'remainder'=>($cents * 13) % 100, 'match'=>$match, 'index'=>$index];
-            $sum += $cents; $tax += $part;
-            if ($match) $matched += $cents;
-        }
-        $remaining = (int) round(($total - $invoiceNet) * 100) - $tax;
-        if ($sum !== (int) round($total * 100) || $matched !== (int) round($amount * 100)
-            || $matched <= 0 || $remaining < 0 || $remaining > count($items)) return null;
-        usort($items, fn ($a, $b) => ($b['remainder'] <=> $a['remainder']) ?: ($a['index'] <=> $b['index']));
-        for ($i = 0; $i < $remaining; $i++) $items[$i]['tax']++;
-        return array_sum(array_map(fn ($item) => $item['match'] ? $item['cents'] - $item['tax'] : 0, $items)) / 100;
     }
 }

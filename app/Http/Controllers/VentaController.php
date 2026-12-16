@@ -3448,6 +3448,20 @@ class VentaController extends Controller
         return FinancialSale::classify($venta)['motivoExclusion'];
     }
 
+    /** Comparar con el informe de servicios sobre la misma lectura, sin otra consulta de ventas. */
+    public function controlDireccionComercial(string $desde, string $hasta, callable $registrar): array
+    {
+        $ventas = $this->mergedServiceReportVentaStream(['fechaInicio' => $desde, 'fechaFin' => $hasta], true);
+        $entrada = (function () use ($ventas, $registrar) {
+            foreach ($ventas as $venta) {
+                $registrar($venta, fn (string $texto) => $this->serviceGroupLabel($texto));
+                yield $venta;
+            }
+        })();
+
+        return $this->buildServiceReportFromVentas($entrada, false)['resumen'];
+    }
+
     private function buildServiceReportFromVentas(
         iterable $ventas,
         bool $includeRows = true,

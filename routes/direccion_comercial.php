@@ -6,5 +6,6 @@ use Illuminate\Support\Facades\Route;
 
 Route::middleware(AuthenticateDireccionComercial::class)->group(function (): void {
     Route::post('/consultar', [DireccionComercialFacturacionController::class, 'consultar']);
+    Route::get('/facturas', [DireccionComercialFacturacionController::class, 'facturas']);
     Route::get('/codigos', [DireccionComercialFacturacionController::class, 'codigos']);
 });
