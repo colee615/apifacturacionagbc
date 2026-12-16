@@ -32,4 +32,14 @@ class DireccionComercialLecturaTest extends TestCase
         $this->assertNull($store->get($sale));
         $this->assertFalse($store->fetch($sale));
     }
+
+    public function test_explicit_net_requires_matching_tax_and_invoice_total(): void
+    {
+        $service = new DireccionComercialFacturacion();
+        $method = new \ReflectionMethod($service, 'neto');
+        $header = ['totalPrecioNeto'=>100, 'iva'=>13];
+        $this->assertSame(100.0, $method->invoke($service, $header, [], 'ABC', 113, 113));
+        $this->assertNull($method->invoke($service, $header, [], 'ABC', 120, 120));
+        $this->assertNull($method->invoke($service, $header, [], 'ABC', 113, 50));
+    }
 }

@@ -186,7 +186,13 @@ class DireccionComercialFacturacion
     private function neto(array $h, array $lines, string $code, float $total, float $amount): ?float
     {
         if (abs($total - $amount) <= .01) {
-            foreach (['montoIva', 'importeIva', 'iva'] as $key) {
+            if (is_numeric($h['totalPrecioNeto'] ?? null) && is_numeric($h['iva'] ?? null)) {
+                $net = (float) $h['totalPrecioNeto'];
+                $tax = (float) $h['iva'];
+                if ($net >= 0 && $tax >= 0 && abs($net + $tax - $total) <= .01) return round($net, 2);
+                return null;
+            }
+            foreach (['montoIva', 'importeIva'] as $key) {
                 if (isset($h[$key]) && is_numeric($h[$key]) && $h[$key] >= 0 && $h[$key] <= $total)
                     return round($total - (float) $h[$key], 2);
             }
