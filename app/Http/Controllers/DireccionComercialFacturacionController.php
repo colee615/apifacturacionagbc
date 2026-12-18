@@ -10,6 +10,16 @@ use Illuminate\Validation\ValidationException;
 
 class DireccionComercialFacturacionController extends Controller
 {
+    public function inicio(Request $request, \App\Services\DireccionComercialLibro $libro): JsonResponse
+    {
+        @set_time_limit(240);
+        $data = $request->validate(['desde' => ['nullable', 'date_format:Y-m-d']]);
+        $result = $this->readOnly(fn () => $libro->inicio($data['desde'] ?? null));
+
+        return response()->json(['ok' => true, 'version' => 1] + $result)
+            ->header('Cache-Control', 'private, no-store');
+    }
+
     public function consultar(Request $request, DireccionComercialFacturacion $service): JsonResponse
     {
         $data = $request->validate([
@@ -25,6 +35,7 @@ class DireccionComercialFacturacionController extends Controller
 
     public function facturas(Request $request, \App\Services\DireccionComercialLibro $libro): JsonResponse
     {
+        @set_time_limit(240);
         $data = $request->validate([
             'desde' => ['required', 'date_format:Y-m-d'],
             'hasta' => ['required', 'date_format:Y-m-d', 'after_or_equal:desde'],

@@ -3449,7 +3449,7 @@ class VentaController extends Controller
     }
 
     /** Comparar con el informe de servicios sobre la misma lectura, sin otra consulta de ventas. */
-    public function controlDireccionComercial(string $desde, string $hasta, callable $registrar): array
+    public function controlDireccionComercial(string $desde, string $hasta, callable $registrar, bool $porServicio = false): array
     {
         $ventas = $this->mergedServiceReportVentaStream(['fechaInicio' => $desde, 'fechaFin' => $hasta], true);
         $entrada = (function () use ($ventas, $registrar) {
@@ -3459,7 +3459,8 @@ class VentaController extends Controller
             }
         })();
 
-        return $this->buildServiceReportFromVentas($entrada, false)['resumen'];
+        $reporte = $this->buildServiceReportFromVentas($entrada, false);
+        return $porServicio ? $reporte : $reporte['resumen'];
     }
 
     private function buildServiceReportFromVentas(

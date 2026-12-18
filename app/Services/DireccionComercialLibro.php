@@ -4,11 +4,40 @@ namespace App\Services;
 
 use App\Http\Controllers\VentaController;
 use App\Support\FinancialSale;
+use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 final class DireccionComercialLibro
 {
     private const REVERSO = '/\b(RETOUR|RETORNO|DEVOLUCI[ÓO]N|REEMBOLSO|REVERS[IÓO]+N|NOTA DE CR[EÉ]DITO)\b/iu';
+
+    /** Busca por día candidato con la misma clasificación fiscal usada por el tablero. */
+    public function inicio(?string $desde = null): array
+    {
+        $limite = $desde ? Carbon::parse($desde, 'America/La_Paz')->toDateString() : null;
+        $ventas = DB::table('ventas')->whereNotNull('cuf')->whereRaw("trim(cuf) <> ''");
+        if ($limite) $ventas->where('created_at', '>=', $limite);
+        $fechas = array_filter([$ventas->min('created_at')]);
+        if (Schema::hasTable('facturacion_carts')) {
+            $fecha = Schema::hasColumn('facturacion_carts', 'emitido_en') ? 'COALESCE(emitido_en, created_at)' : 'created_at';
+            $carts = DB::table('facturacion_carts');
+            if ($limite) $carts->whereRaw($fecha.' >= ?', [$limite]);
+            $fechas = array_filter([...$fechas, $carts->selectRaw('MIN('.$fecha.') as fecha')->first()->fecha ?? null]);
+        }
+        $hoy = Carbon::now('America/La_Paz')->toDateString();
+        if (!$fechas || ($primera = substr((string) min($fechas), 0, 10)) > $hoy) {
+            return ['fecha'=>null, 'siguiente'=>null];
+        }
+        $dia = Carbon::parse($primera, 'America/La_Paz')->startOfDay();
+        $primeraVigente = null;
+        foreach ($this->leer($dia->toDateString(), $dia->toDateString())['documentos'] as $doc) {
+            if ($doc['estado'] === 'vigente' && (!$primeraVigente || $doc['fecha'] < $primeraVigente)) {
+                $primeraVigente = $doc['fecha'];
+            }
+        }
+        return ['fecha'=>$primeraVigente, 'siguiente'=>$primeraVigente ? null : $dia->addDay()->toDateString()];
+    }
 
     public function leer(string $desde, string $hasta): array
     {
@@ -19,12 +48,23 @@ final class DireccionComercialLibro
             ->where('created_at', '>=', $desde)->where('created_at', '<', date('Y-m-d', strtotime($hasta.' +1 day')))
             ->pluck('motivo', 'id');
         $filas = [];
-        $control = app(VentaController::class)->controlDireccionComercial($desde, $hasta,
+        $reporte = app(VentaController::class)->controlDireccionComercial($desde, $hasta,
             function (array $venta, callable $servicio) use (&$filas, $duplicados, $motivos) {
                 $cuf = strtoupper(trim((string) ($venta['cuf'] ?? '')));
                 $filas[] = $this->documento($venta, $servicio, $duplicados->has($cuf),
                     (string) $motivos->get($venta['id'] ?? '', ''));
-            });
+            }, true);
+        $control = $reporte['resumen'];
+        $servicios = [];
+        foreach ($reporte['servicios'] as $servicio) {
+            // El informe financiero aporta el control independiente por servicio, sin datos personales.
+            $servicios[mb_strtoupper(trim($servicio['servicio']))] = [
+                'total'=>FinancialSale::cents($servicio['totalMonto']),
+                'vendido'=>FinancialSale::cents($servicio['totalMontoVendido']),
+                'anulado'=>FinancialSale::cents($servicio['totalMontoAnulado']),
+                'ajuste'=>FinancialSale::cents($servicio['totalMontoAjusteCabeceraDetalle']),
+            ];
+        }
         return [
             'version' => 1, 'desde' => $desde, 'hasta' => $hasta, 'registros' => count($filas),
             'inicio_ventas' => substr((string) DB::table('ventas')->where('estado', 1)
@@ -36,6 +76,7 @@ final class DireccionComercialLibro
                 'anulado' => FinancialSale::cents($control['totalMontoAnulado']),
                 'ajuste' => FinancialSale::cents($control['totalMontoAjusteCabeceraDetalle']),
             ],
+            'control_servicios' => $servicios,
             'documentos' => $filas,
         ];
     }

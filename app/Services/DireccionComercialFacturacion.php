@@ -30,7 +30,8 @@ class DireccionComercialFacturacion
     {
         return DB::table('ventas as v')->where('v.estado', 1)->whereNull('v.anulada_at')
             ->whereIn(DB::raw('upper(trim(v.estado_sufe))'), self::VIGENTES)
-            ->whereNotNull('v.numero_factura')->whereRaw("trim(v.numero_factura) <> ''");
+            ->whereNotNull('v.numero_factura')->whereRaw("trim(v.numero_factura) <> ''")
+            ->whereNotNull('v.cuf')->whereRaw("trim(v.cuf) <> ''");
     }
 
     public function codigos(string $desde, string $hasta, int $cursor): array
@@ -66,7 +67,7 @@ class DireccionComercialFacturacion
         }
         $saleIds = $matches->pluck('venta_id')->unique()->values();
         $sales = $saleIds->isEmpty() ? collect() : DB::table('ventas')->whereIn('id', $saleIds)->get([
-            'id', 'estado', 'anulada_at', 'estado_sufe', 'numero_factura', 'cuf', 'total',
+            'id', 'estado', 'created_at', 'anulada_at', 'estado_sufe', 'numero_factura', 'cuf', 'total',
             'codigoSeguimiento', 'origen_venta_tipo', 'motivo', 'contrato_cobro_estado',
             'contrato_cobro_total', 'contrato_cobro_retencion_importe', 'contrato_cobro_multa_importe',
             'contrato_pagos', 'contrato_pago_importe', 'contrato_pago_fecha',
@@ -105,7 +106,7 @@ class DireccionComercialFacturacion
                     if (! in_array($state, ['ANULADA', 'ANULADO'], true)) $pending = true;
                     continue;
                 }
-                if (! trim((string) $sale->numero_factura)) { $pending = true; continue; }
+                if (! trim((string) $sale->numero_factura) || ! trim((string) $sale->cuf)) { $pending = true; continue; }
                 $saleLines = $lines->get($sale->id, collect());
                 if (preg_match('/\b(RETOUR|RETORNO|DEVOLUCI[ÓO]N)\b/iu',
                     implode(' ', [$sale->origen_venta_tipo, $sale->motivo, ...$saleLines->pluck('descripcion')->all()]))) continue;
@@ -172,7 +173,8 @@ class DireccionComercialFacturacion
         return [
             'codigo' => $code, 'estado' => 'verificada', 'venta_id' => (string) $sale->id,
             'numero_factura' => (string) $sale->numero_factura, 'cuf' => $sale->cuf,
-            'fecha_factura' => $date, 'importe_facturado' => round($amount, 2),
+            'fecha_factura' => $date, 'fecha_reporte' => $this->fecha($sale->created_at ?? null),
+            'importe_facturado' => round($amount, 2),
             'total_venta' => $total, 'cobro_venta' => $paid, 'fecha_cobro' => $paidAt,
             'cliente_fiscal_tipo' => $identity ? (string) $header['codigoTipoDocumentoIdentidad'] : null,
             'cliente_fiscal_documento' => $identity ? trim((string) $header['numeroDocumento']) : null,
