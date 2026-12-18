@@ -7,7 +7,7 @@ use Illuminate\Support\Facades\DB;
 
 class DireccionComercialFacturacion
 {
-    private const VIGENTES = ['PROCESADA', 'PROCESADO', 'FACTURADA', 'EMITIDO', 'REGISTRADA_OFICIAL'];
+    private const VIGENTES = ['PROCESADA', 'PROCESADO', 'FACTURADA', 'EMITIDO'];
     private const TAMANO_PAGINA = 500;
 
     public static function codigo(?string $value): string
@@ -99,6 +99,8 @@ class DireccionComercialFacturacion
                 $sale = $sales->get($match->venta_id);
                 if (! $sale || $sale->anulada_at || ! $sale->estado) continue;
                 $state = strtoupper(trim((string) $sale->estado_sufe));
+                // Los oficiales se excluyen también cuando se consulta una guía individual.
+                if ($state === 'REGISTRADA_OFICIAL') continue;
                 if (! in_array($state, self::VIGENTES, true)) {
                     if (! in_array($state, ['ANULADA', 'ANULADO'], true)) $pending = true;
                     continue;
