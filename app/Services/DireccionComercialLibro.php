@@ -128,6 +128,14 @@ final class DireccionComercialLibro
             'numero' => $numero, 'fecha' => substr((string) ($venta['fecha'] ?? ''), 0, 10),
             'referencia' => (string) ($venta['id'] ?? $venta['cartId'] ?? ''),
             'regional' => data_get($venta, 'regional.nombre'), 'oficina' => data_get($venta, 'sucursal.nombre'),
+            // Datos de origen conservados en la venta, incluidos los puntos de venta.
+            'oficina_facturacion' => [
+                'nombre' => data_get($venta, 'sucursal.nombre'),
+                'codigo_sucursal' => data_get($venta, 'sucursal.codigoSucursal'),
+                'punto_venta' => data_get($venta, 'sucursal.puntoVenta'),
+                'departamento' => data_get($venta, 'sucursal.departamento'),
+                'municipio' => $venta['municipio'] ?? null,
+            ],
             'estado' => $estado, 'categoria' => $f['categoria'], 'importe' => $f['importeCentavos'],
             'vendido' => $f['incluidaEnTotalVendido'], 'ajuste' => $ajuste, 'lineas' => $lineas,
         ];

@@ -34,4 +34,15 @@ class DireccionComercialLibroTest extends TestCase
         $this->assertSame('ajuste', $adjusted['estado']);
         $this->assertSame(-1, $adjusted['ajuste']);
     }
+
+    public function test_preserves_the_fiscal_office_and_zero_point_from_the_sale(): void
+    {
+        $sale = ['id'=>22, 'fecha'=>'2026-12-10', 'estado_sufe'=>'PROCESADA', 'numeroFactura'=>'50',
+            'cuf'=>'ABC', 'total'=>'10.25', 'detalle'=>[['descripcion'=>'Casilla','total_linea'=>'10.25']],
+            'sucursal'=>['nombre'=>'LA PAZ','codigoSucursal'=>0,'puntoVenta'=>0,'departamento'=>'LA PAZ'],
+            'municipio'=>'LA PAZ'];
+        $doc = (new DireccionComercialLibro)->documento($sale, fn ($s) => $s);
+        $this->assertSame(['nombre'=>'LA PAZ','codigo_sucursal'=>0,'punto_venta'=>0,
+            'departamento'=>'LA PAZ','municipio'=>'LA PAZ'], $doc['oficina_facturacion']);
+    }
 }
