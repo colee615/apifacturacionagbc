@@ -49,7 +49,14 @@ trait StreamsServiceReports
             }
         }
         if (!$includeAnnulled) {
-            $ventasQuery->whereRaw("upper(coalesce(estado_sufe, '')) in ('PROCESADA', 'REGISTRADA_OFICIAL', 'ANULACION_SOLICITADA', 'ANULACION_OBSERVADA')");
+            $ventasQuery->where(function ($query) {
+                $query->whereRaw("upper(coalesce(estado_sufe, '')) in ('PROCESADA', 'REGISTRADA_OFICIAL', 'ANULACION_SOLICITADA', 'ANULACION_OBSERVADA')")
+                    ->orWhere(function ($contingency) {
+                        $contingency->whereRaw("upper(coalesce(estado_sufe, '')) = 'CONTINGENCIA_CREADA'")
+                            ->whereRaw("trim(coalesce(cast(numero_factura as varchar), '')) not in ('', '-', '0')")
+                            ->whereRaw("trim(coalesce(cuf, '')) <> ''");
+                    });
+            });
         }
 
         if ($cartQuery && ! $includeAnnulled) {

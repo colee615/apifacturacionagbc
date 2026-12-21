@@ -3394,12 +3394,15 @@ class VentaController extends Controller
         $paymentStatus = strtolower(trim((string) ($payload['estado_pago'] ?? '')));
         $statusKey = strtoupper(trim((string) data_get($payload, 'status.key', '')));
         $paymentMethod = strtolower(trim((string) ($payload['metodo_pago'] ?? '')));
+        $contingency = FinancialSale::hasContingencyDocument(array_merge($payload, [
+            'estado_sufe' => $linkedStatus ?: data_get($payload, 'respuesta_emision.estadoSufe', ''),
+        ]));
 
         if (! $includeAnnulled) {
             $emissionChannel = strtolower(trim((string) ($payload['canal_emision'] ?? '')));
             $isQr = $paymentMethod === 'qr' || $emissionChannel === 'qr';
             $isCash = ! $isQr && in_array($paymentMethod, ['', 'efectivo', 'cash'], true);
-            $isInvoiced = in_array($linkedStatus, self::REPORT_ACTIVE_FISCAL_STATES, true)
+            $isInvoiced = $contingency || in_array($linkedStatus, self::REPORT_ACTIVE_FISCAL_STATES, true)
                 || in_array($statusKey, ['FACTURADA', 'PROCESADO', 'REGISTRADA_OFICIAL', 'ANULACION_SOLICITADA', 'ANULACION_OBSERVADA'], true);
 
             return ! $isInvoiced
@@ -3412,7 +3415,7 @@ class VentaController extends Controller
 
         $isQr = $this->isQrPaymentRow($payload);
         $isCash = ! $isQr && in_array($paymentMethod, ['', 'efectivo', 'cash'], true);
-        $isInvoiced = in_array($linkedStatus, self::REPORT_ACTIVE_FISCAL_STATES, true)
+        $isInvoiced = $contingency || in_array($linkedStatus, self::REPORT_ACTIVE_FISCAL_STATES, true)
             || in_array($statusKey, ['FACTURADA', 'PROCESADO', 'REGISTRADA_OFICIAL', 'ANULACION_SOLICITADA', 'ANULACION_OBSERVADA'], true);
         $isAnnulled = $this->isServiceReportAnnulled(array_merge($payload, [
             'estado_sufe' => $linkedStatus !== '' ? $linkedStatus : ($payload['estado_sufe'] ?? ''),
@@ -5873,6 +5876,11 @@ class VentaController extends Controller
                             ->whereRaw("upper(coalesce(estado_sufe, '')) not in ('PROCESADA', 'REGISTRADA_OFICIAL', 'OBSERVADA', 'RECEPCIONADA', 'CONTINGENCIA_CREADA')");
                     });
             })
+            ->where(function ($scope) {
+                $scope->whereRaw("upper(coalesce(estado_sufe, '')) <> 'CONTINGENCIA_CREADA'")
+                    ->orWhereRaw("trim(coalesce(cast(numero_factura as varchar), '')) in ('', '-', '0')")
+                    ->orWhereRaw("trim(coalesce(cuf, '')) = ''");
+            })
             ->latest('created_at')
             ->get([
                 'id',
@@ -5924,7 +5932,7 @@ class VentaController extends Controller
         $cartRejectedIncidencias = collect();
         if (Schema::hasTable('facturacion_carts')) {
             $cartHasLinkedVentaExpr = $this->cartHasLinkedVentaExpr('facturacion_carts');
-            $cartHasActiveLinkedVentaExpr = $this->cartHasActiveLinkedVentaExpr('facturacion_carts');
+            $cartHasActiveLinkedVentaExpr = $this->cartHasDocumentedLinkedVentaExpr('facturacion_carts');
             $cartFacturaEmitidaExpr = "(
                 ({$cartHasLinkedVentaExpr} and {$cartHasActiveLinkedVentaExpr})
                 or (not {$cartHasLinkedVentaExpr} and upper(coalesce(estado_emision, 'NO_APLICA')) = 'FACTURADA')
@@ -6196,7 +6204,7 @@ class VentaController extends Controller
         )";
     }
 
-    private function cartHasActiveLinkedVentaExpr(string $cartAlias = 'facturacion_carts'): string
+    private function cartHasDocumentedLinkedVentaExpr(string $cartAlias = 'facturacion_carts'): string
     {
         return "exists (
             select 1
@@ -6204,7 +6212,14 @@ class VentaController extends Controller
             where cast(venta_qr.origen_venta_id as varchar) = cast({$cartAlias}.id as varchar)
                 and venta_qr.origen_venta_tipo in ('facturacion_cart', 'facturacion_cart_remote')
                 and venta_qr.estado = 1
-                and upper(coalesce(venta_qr.estado_sufe, '')) in ('PROCESADA', 'REGISTRADA_OFICIAL', 'ANULACION_SOLICITADA', 'ANULACION_OBSERVADA')
+                and (
+                    upper(coalesce(venta_qr.estado_sufe, '')) in ('PROCESADA', 'REGISTRADA_OFICIAL', 'ANULACION_SOLICITADA', 'ANULACION_OBSERVADA')
+                    or (
+                        upper(coalesce(venta_qr.estado_sufe, '')) = 'CONTINGENCIA_CREADA'
+                        and trim(coalesce(cast(venta_qr.numero_factura as varchar), '')) not in ('', '-', '0')
+                        and trim(coalesce(venta_qr.cuf, '')) <> ''
+                    )
+                )
         )";
     }
 

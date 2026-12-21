@@ -12,11 +12,12 @@ final class FinancialReport
             'totalQrPagadoPendienteFactura', 'totalTarjetaCancelado', 'totalTarjetaPendiente',
             'totalTarjetaPagadoPendienteFactura', 'totalEcaFacturado', 'totalContratosNoSumados',
             'totalOficial', 'totalNoIncluido', 'totalRegistros', 'diferenciaCabeceraDetalle',
-            'diferenciaCabeceraDetalleQr', 'diferenciaCabeceraDetalleTarjeta', 'diferenciaCabeceraDetalleEfectivo'], 0.0)
+            'diferenciaCabeceraDetalleQr', 'diferenciaCabeceraDetalleTarjeta', 'diferenciaCabeceraDetalleEfectivo',
+            'totalContingencia'], 0.0)
             + array_fill_keys(['cantidadRegistros', 'facturadas', 'qrFacturadas', 'tarjetaFacturadas', 'electronicasFacturadas',
                 'facturasAnuladas', 'qrCancelado', 'qrPendiente', 'qrPagadoPendienteFactura',
                 'tarjetaCancelado', 'tarjetaPendiente', 'tarjetaPagadoPendienteFactura',
-                'ecaFacturadas', 'contratosNoSumados', 'oficiales', 'observadas'], 0);
+                'ecaFacturadas', 'contratosNoSumados', 'oficiales', 'observadas', 'cantidadContingencia'], 0);
     }
 
     public static function branchKey(array $sale): string
@@ -56,6 +57,8 @@ final class FinancialReport
                     'fecha' => $sale['fecha'] ?? null,
                     'usuario' => trim((string) data_get($sale, 'usuario.nombre', '')) ?: 'Sin usuario',
                     'sucursal' => $branch,
+                    'estadoFiscal' => $f['estadoFiscal'],
+                    'facturaEnContingencia' => $f['facturaEnContingencia'],
                     'total' => $amount,
                 ];
             }
@@ -64,6 +67,10 @@ final class FinancialReport
             if ($f['incluidaEnTotalVendido']) {
                 $delta['totalVendido'] = $amount;
                 $delta['facturadas'] = 1;
+                if ($f['facturaEnContingencia']) {
+                    $delta['totalContingencia'] = $amount;
+                    $delta['cantidadContingencia'] = 1;
+                }
                 if ($f['medioPago'] === 'QR') {
                     $delta['totalQrFacturado'] = $amount;
                     $delta['totalQrPorDetalle'] = $detailCents / 100.0;
@@ -88,7 +95,7 @@ final class FinancialReport
             if ($f['anulada']) {
                 $delta['totalFacturasAnuladas'] = $amount;
                 $delta['facturasAnuladas'] = 1;
-            } elseif ($f['facturaVigente'] || $f['categoria']==='OFICIAL') {
+            } elseif ($f['documentoEmitido'] || $f['categoria']==='OFICIAL') {
                 $field = ['CONTRATO'=>'totalContratosNoSumados','ECA'=>'totalEcaFacturado','OFICIAL'=>'totalOficial'][$f['categoria']] ?? null;
                 if ($field) {
                     $delta[$field] = $amount;
@@ -112,12 +119,12 @@ final class FinancialReport
                     $delta[$pendingTotalField] = $amount;
                     $delta[$pendingCountField] = 1;
                 }
-                elseif (!$f['pagoCancelado'] && !$f['anulada'] && !$f['facturaVigente']) {
+                elseif (!$f['pagoCancelado'] && !$f['anulada'] && !$f['documentoEmitido']) {
                     $delta[$unbilledTotalField] = $amount;
                     $delta[$unbilledCountField] = 1;
                 }
             }
-            if (!$f['facturaVigente'] && !$f['anulada'] && $f['categoria']!=='OFICIAL') $delta['observadas']=1;
+            if (!$f['documentoEmitido'] && !$f['anulada'] && $f['categoria']!=='OFICIAL') $delta['observadas']=1;
             $delta['diferenciaCabeceraDetalle']=$detailDifference/100.0;
             foreach ($delta as $field=>$value) {
                 foreach ([&$summary, &$branches[$key], &$users[$userKey], &$days[$day]] as &$bucket) {
@@ -128,13 +135,13 @@ final class FinancialReport
             $reasons=[];
             if ($detailDifference!==0) $reasons[]='DIFERENCIA_CABECERA_DETALLE';
             if (empty($sale['detalle'])) $reasons[]='SIN_DETALLE';
-            if ($f['pagoCancelado'] && $f['facturaVigente']) $reasons[]='FACTURA_VIGENTE_PAGO_CANCELADO';
+            if ($f['pagoCancelado'] && $f['documentoEmitido']) $reasons[]='FACTURA_VIGENTE_PAGO_CANCELADO';
             if ($f['motivoExclusion']==='PAGO_SIN_EVIDENCIA') $reasons[]='PAGO_SIN_EVIDENCIA';
-            if ($f['motivoExclusion']==='PAGO_PENDIENTE' && $f['facturaVigente']) $reasons[]='FACTURA_VIGENTE_PAGO_PENDIENTE';
-            if ($f['pagoConfirmado'] && !$f['facturaVigente'] && !$f['anulada'] && $f['categoria']==='NORMAL') $reasons[]='COBRO_SIN_FACTURA_VIGENTE';
+            if ($f['motivoExclusion']==='PAGO_PENDIENTE' && $f['documentoEmitido']) $reasons[]='FACTURA_VIGENTE_PAGO_PENDIENTE';
+            if ($f['pagoConfirmado'] && !$f['documentoEmitido'] && !$f['anulada'] && $f['categoria']==='NORMAL') $reasons[]='COBRO_SIN_FACTURA_VIGENTE';
             $cuf=trim((string)($sale['cuf']??''));
             $payment=trim((string)($sale['qr_transaction_id']??''));
-            if ($f['facturaVigente']) {
+            if ($f['documentoEmitido']) {
                 if ($cuf!=='' && isset($activeCufs[$cuf])) $reasons[]='CUF_VIGENTE_DUPLICADO';
                 if ($cuf!=='') $activeCufs[$cuf]=true;
                 if ($f['medioPago']==='QR' && $payment!=='') {
@@ -194,7 +201,7 @@ final class FinancialReport
             'pagosQr'=>['cantidadTransaccionesIdentificadas'=>count($seenPaidQr),'importeVinculadoSinDuplicar'=>$paidQrCents/100.0,
                 'alcance'=>'Importes asociados en la base local; requiere contraste con extracto bancario. No representa devoluciones.'],
             'incidencias'=>$issues,'meta'=>['cantidadIncidencias'=>$issueCount,'incidenciasTruncadas'=>$issueCount>count($issues),'limiteIncidencias'=>$issueLimit,
-            'criterio'=>'Total vendido = efectivo facturado + QR facturado + tarjeta NFC facturada con pago confirmado. Las columnas PorDetalle y diferenciaCabeceraDetalle comparan las líneas con el total de factura. Anuladas y pagos cancelados no suman. ECA, contratos y oficiales se informan por separado.']];
+            'criterio'=>'Total vendido = efectivo + QR + tarjeta NFC con factura vigente o documento de contingencia creado y pago confirmado. La contingencia se incluye en el total y se muestra también por separado. Las columnas PorDetalle y diferenciaCabeceraDetalle comparan las líneas con el total de factura. Anuladas y pagos cancelados no suman. ECA, contratos y oficiales se informan por separado.']];
         if ($includeInvoiceDetails) {
             usort($invoiceDetails, fn ($left, $right) => strcmp((string) ($right['fecha'] ?? ''), (string) ($left['fecha'] ?? '')));
             $report['facturas'] = $invoiceDetails;

@@ -5,7 +5,7 @@ namespace App\Support;
 /** Read-only classification of one fiscal attempt and its payment evidence. */
 final class FinancialSale
 {
-    public const VERSION = '2026-11-18.1';
+    public const VERSION = '2026-12-21.1';
     public const ACTIVE = ['PROCESADA', 'PROCESADO', 'FACTURADA', 'EMITIDO', 'ANULACION_SOLICITADA', 'ANULACION_OBSERVADA'];
     public const ANNULLED = ['ANULADA', 'ANULADO', 'DESCARTADA'];
 
@@ -75,11 +75,25 @@ final class FinancialSale
         return $eca ? 'ECA' : 'NORMAL';
     }
 
+    /** A created contingency has a fiscal document even while SEFE regularizes it. */
+    public static function hasContingencyDocument(array $sale): bool
+    {
+        if (self::fiscalState($sale) !== 'CONTINGENCIA_CREADA') return false;
+
+        $number = trim((string) (($sale['numeroFactura'] ?? null) ?: ($sale['numero_factura'] ?? '')));
+        $cuf = trim((string) (($sale['cuf'] ?? null) ?: data_get($sale, 'seguimiento.cuf')
+            ?: data_get($sale, 'respuesta_emision.factura.cuf') ?: data_get($sale, 'respuesta_emision.cuf', '')));
+
+        return $number !== '' && $number !== '-' && $number !== '0' && $cuf !== '';
+    }
+
     public static function classify(array $sale): array
     {
         $state = self::fiscalState($sale);
         $annulled = in_array($state, self::ANNULLED, true);
         $active = in_array($state, self::ACTIVE, true);
+        $contingency = self::hasContingencyDocument($sale);
+        $documentIssued = $active || $contingency;
         $qr = self::isQr($sale);
         $card = self::isT2pCard($sale);
         $manualDelivery = strtoupper(trim((string) ($sale['origenVentaTipo'] ?? $sale['origen_venta_tipo'] ?? ''))) === 'ENTREGA_MANUAL';
@@ -88,19 +102,20 @@ final class FinancialSale
         $canceled = in_array($payment, ['cancelado', 'anulado', 'fallido', 'reembolsado', 'revertido'], true);
         $paid = in_array($payment, ['pagado', 'confirmado'], true);
         // Legacy cash invoices have no separate payment entity. Never infer QR payment from a CUF.
-        $cashLegacy = !$manualDelivery && !$qr && !$card && $payment === '' && $active;
+        $cashLegacy = !$manualDelivery && !$qr && !$card && $payment === '' && $documentIssued;
         $category = self::category($sale);
         $reason = $annulled ? 'FACTURA_ANULADA'
             : ($canceled ? 'PAGO_CANCELADO'
             : ($category !== 'NORMAL' ? $category
-            : (!$active ? 'SIN_FACTURA_VIGENTE'
+            : (!$documentIssued ? 'SIN_FACTURA_VIGENTE'
             : (!$paid && !$cashLegacy ? ($payment === '' ? 'PAGO_SIN_EVIDENCIA' : 'PAGO_PENDIENTE') : null))));
         $amount = self::cents($sale['total'] ?? 0);
         if ($amount < 0) $reason = 'IMPORTE_NEGATIVO';
         return [
             'version' => self::VERSION, 'estadoFiscal' => $state, 'estadoPago' => $payment ?: 'sin_evidencia',
             'medioPago' => $medium, 'categoria' => $category,
-            'anulada' => $annulled, 'facturaVigente' => $active, 'pagoConfirmado' => $paid || $cashLegacy,
+            'anulada' => $annulled, 'facturaVigente' => $active, 'facturaEnContingencia' => $contingency,
+            'documentoEmitido' => $documentIssued, 'pagoConfirmado' => $paid || $cashLegacy,
             'pagoCancelado' => $canceled, 'efectivoSinRegistroPago' => $cashLegacy,
             'incluidaEnTotalVendido' => $reason === null, 'motivoExclusion' => $reason,
             'importeCentavos' => $amount, 'totalVendido' => $reason === null ? $amount /100.0 : 0.0,
