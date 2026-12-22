@@ -46,6 +46,25 @@ class InvoiceIncidentReportEndpointTest extends TestCase
         $this->assertEquals(10.50, $data['resumen']['importe']);
     }
 
+    public function test_regional_filter_is_applied_before_sefe_lookups(): void
+    {
+        $this->setReportUser((object) ['email' => 'cajera@example.test']);
+        $controller = new IncidentReportTestController(new SufeSectorUnoValidator());
+        $controller->rows = [
+            ['id' => 1, 'estado_sufe' => 'OBSERVADA', 'total' => '10.00',
+                'sucursal' => ['codigoSucursal' => 2, 'puntoVenta' => 0]],
+            ['id' => 2, 'estado_sufe' => 'OBSERVADA', 'total' => '20.00',
+                'sucursal' => ['codigoSucursal' => 1, 'puntoVenta' => 0]],
+        ];
+        $request = Request::create('/admin/ventas/reportes/incidencias-facturas', 'GET', [
+            'fechaInicio' => '2026-12-22', 'fechaFin' => '2026-12-22',
+            'filtrarAmbitos' => '1', 'ambitos' => ['002-0'],
+        ]);
+        $data = $controller->reporteIncidenciasFacturas($request)->getData(true);
+        $this->assertCount(1, $data['incidencias']);
+        $this->assertSame(1, $data['incidencias'][0]['id']);
+    }
+
     public function test_reversed_period_is_rejected(): void
     {
         $controller = new IncidentReportTestController(new SufeSectorUnoValidator());

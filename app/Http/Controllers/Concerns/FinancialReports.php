@@ -4,7 +4,7 @@ namespace App\Http\Controllers\Concerns;
 
 use App\Support\FinancialReport;
 use App\Support\FinancialSale;
-use App\Support\InvoiceIncidentReport;
+use App\Services\InvoiceIncidentReportService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -47,6 +47,9 @@ trait FinancialReports
             'fechaFin' => ['required', 'date_format:Y-m-d', 'after_or_equal:fechaInicio'],
             'codigoSucursal' => ['nullable', 'integer', 'min:0'],
             'puntoVenta' => ['nullable', 'integer', 'min:0'],
+            'filtrarAmbitos' => ['sometimes', 'boolean'],
+            'ambitos' => ['sometimes', 'array'],
+            'ambitos.*' => ['string', 'regex:/^\d{3,}-\d+$/D'],
         ]);
 
         $branchCode = isset($validated['codigoSucursal']) ? (int) $validated['codigoSucursal'] : null;
@@ -56,7 +59,10 @@ trait FinancialReports
             'fechaFin' => $validated['fechaFin'],
         ]);
 
-        $report = InvoiceIncidentReport::build($this->financialReportRows($filters, true), $branchCode, $point);
+        $report = app(InvoiceIncidentReportService::class)->build(
+            $this->financialReportRows($filters, true), $branchCode, $point,
+            !empty($validated['filtrarAmbitos']) ? ($validated['ambitos'] ?? []) : null
+        );
 
         return response()->json([
             'fechaInicio' => $validated['fechaInicio'],

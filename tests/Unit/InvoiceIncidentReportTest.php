@@ -83,24 +83,20 @@ class InvoiceIncidentReportTest extends TestCase
         $contingency = InvoiceIncidentReport::row($this->sale([
             'estado_sufe' => 'CONTINGENCIA_CREADA', 'cuf' => 'CUF123',
         ]));
-        $this->assertSame('PENDIENTE', $contingency['tipo']);
-        $this->assertStringContainsString('regularización', $contingency['motivo']);
-        $this->assertSame('PENDIENTE', InvoiceIncidentReport::row($this->sale([
+        $this->assertSame('POR_VERIFICAR', $contingency['tipo']);
+        $this->assertStringContainsString('SEFE', $contingency['motivo']);
+        $this->assertSame('POR_VERIFICAR', InvoiceIncidentReport::row($this->sale([
             'estado_sufe' => 'CONTINGENCIA_CREADA', 'cuf' => '',
         ]))['tipo']);
     }
 
-    public function test_created_contingencies_with_local_success_remain_in_the_pending_report(): void
+    public function test_contingency_event_alone_does_not_mean_the_invoice_is_pending(): void
     {
         $sale = $this->sale([
             'estado_sufe' => 'PROCESADA', 'tipoEmisionSufe' => 'CONTINGENCIA',
             'numeroFactura' => '8891', 'cuf' => 'CUF123',
         ]);
-        $report = InvoiceIncidentReport::build([$sale]);
-        $this->assertCount(1, $report['incidencias']);
-        $this->assertSame(1, $report['resumen']['porTipo']['PENDIENTE']);
-        $this->assertSame('8891', $report['incidencias'][0]['numeroFactura']);
-        $this->assertStringContainsString('regularización', $report['incidencias'][0]['motivo']);
+        $this->assertNull(InvoiceIncidentReport::row($sale));
 
         $this->assertNull(InvoiceIncidentReport::row(array_replace($sale, ['tipoEmisionSufe' => 'EMISION'])));
         $this->assertNull(InvoiceIncidentReport::row(array_replace($sale, ['estado_sufe' => 'ANULADA'])));
@@ -118,7 +114,7 @@ class InvoiceIncidentReportTest extends TestCase
         ];
         $report = InvoiceIncidentReport::build($rows, 0, 0);
         $this->assertCount(2, $report['incidencias']);
-        $this->assertSame(['OBSERVADA' => 1, 'RECHAZADA' => 1, 'PENDIENTE' => 0], $report['resumen']['porTipo']);
+        $this->assertSame(['OBSERVADA' => 1, 'RECHAZADA' => 1, 'PENDIENTE' => 0, 'POR_VERIFICAR' => 0], $report['resumen']['porTipo']);
         $this->assertEquals(0.30, $report['resumen']['importe']);
         $this->assertCount(1, InvoiceIncidentReport::build($rows, 10, 1)['incidencias']);
         $this->assertCount(0, InvoiceIncidentReport::build($rows, 10, 0)['incidencias']);

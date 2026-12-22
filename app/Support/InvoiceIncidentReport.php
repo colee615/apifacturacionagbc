@@ -28,7 +28,11 @@ final class InvoiceIncidentReport
 
         $type = null;
         $reason = '';
-        if (str_contains($state, 'OBSERVAD')) {
+        $verificationError = trim((string) ($sale['errorConsultaSefe'] ?? ''));
+        if ($verificationError !== '') {
+            $type = 'POR_VERIFICAR';
+            $reason = $verificationError;
+        } elseif (str_contains($state, 'OBSERVAD')) {
             $type = 'OBSERVADA';
             $reason = str_contains($state, 'ANULACION') ? 'Anulación observada' : 'Factura observada';
         } elseif (str_contains($state, 'RECHAZ') || ($discardedWithIncident && str_contains($emissionState, 'RECHAZ'))) {
@@ -41,16 +45,10 @@ final class InvoiceIncidentReport
             $type = 'PENDIENTE';
             $reason = str_contains($state, 'ANULACION') ? 'Anulación pendiente' : 'Procesamiento fiscal pendiente';
         } elseif ($state === 'CONTINGENCIA_CREADA') {
-            $type = 'PENDIENTE';
-            $reason = ($financial['facturaEnContingencia'] ?? false)
-                ? 'Contingencia emitida, pendiente de regularización SEFE'
-                : 'Contingencia sin número de factura o CUF';
-        } elseif ($emissionType === 'CONTINGENCIA'
-            && in_array($state, ['PROCESADA', 'PROCESADO', 'FACTURADA', 'EMITIDO', 'EMITIDA'], true)) {
-            // EXITO for a contingency confirms creation. Local PROCESADA alone
-            // does not establish that SEFE completed regularization.
-            $type = 'PENDIENTE';
-            $reason = 'Contingencia creada, pendiente de confirmar regularización en SEFE';
+            // The event type records how the invoice was created. It does not
+            // establish the current status in SEFE.
+            $type = 'POR_VERIFICAR';
+            $reason = 'Contingencia creada, estado actual de SEFE sin confirmar';
         } elseif (in_array($medium, ['QR', 'TARJETA NFC'], true)
             && in_array($payment, ['rechazado', 'rechazada', 'fallido'], true)
             && !($financial['documentoEmitido'] ?? false)) {
@@ -106,10 +104,19 @@ final class InvoiceIncidentReport
         ];
     }
 
+    public static function matchesScope(array $sale, ?int $branchCode, ?int $point): bool
+    {
+        $branch = (array) ($sale['sucursal'] ?? []);
+        $code = $branch['codigoSucursal'] ?? $sale['codigoSucursal'] ?? null;
+        $salePoint = $branch['puntoVenta'] ?? $sale['puntoVenta'] ?? null;
+        return ($branchCode === null || (is_numeric($code) && (int) $code === $branchCode))
+            && ($point === null || (is_numeric($salePoint) && (int) $salePoint === $point));
+    }
+
     public static function build(iterable $sales, ?int $branchCode = null, ?int $point = null): array
     {
         $rows = [];
-        $counts = ['OBSERVADA' => 0, 'RECHAZADA' => 0, 'PENDIENTE' => 0];
+        $counts = ['OBSERVADA' => 0, 'RECHAZADA' => 0, 'PENDIENTE' => 0, 'POR_VERIFICAR' => 0];
         $total = 0;
         foreach ($sales as $sale) {
             $row = self::row($sale);
