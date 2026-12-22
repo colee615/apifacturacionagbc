@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Concerns;
 
 use App\Support\FinancialReport;
 use App\Support\FinancialSale;
+use App\Support\InvoiceIncidentReport;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -36,6 +37,32 @@ trait FinancialReports
     public function financialReportSnapshot(array $filters, int $issueLimit = 500, bool $includeInvoiceDetails = false): array
     {
         return FinancialReport::build($this->financialReportRows($filters), $issueLimit, $includeInvoiceDetails);
+    }
+
+    /** Incidents are derived from the same fiscal and payment snapshot as Control de cierre. */
+    public function reporteIncidenciasFacturas(Request $request)
+    {
+        $validated = $request->validate([
+            'fechaInicio' => ['required', 'date_format:Y-m-d'],
+            'fechaFin' => ['required', 'date_format:Y-m-d', 'after_or_equal:fechaInicio'],
+            'codigoSucursal' => ['nullable', 'integer', 'min:0'],
+            'puntoVenta' => ['nullable', 'integer', 'min:0'],
+        ]);
+
+        $branchCode = isset($validated['codigoSucursal']) ? (int) $validated['codigoSucursal'] : null;
+        $point = isset($validated['puntoVenta']) ? (int) $validated['puntoVenta'] : null;
+        $filters = $this->resolveIdentityFilters($request, [
+            'fechaInicio' => $validated['fechaInicio'],
+            'fechaFin' => $validated['fechaFin'],
+        ]);
+
+        $report = InvoiceIncidentReport::build($this->financialReportRows($filters, true), $branchCode, $point);
+
+        return response()->json([
+            'fechaInicio' => $validated['fechaInicio'],
+            'fechaFin' => $validated['fechaFin'],
+            'alcance' => (!empty($filters['origen_usuario_email']) || !empty($filters['origen_usuario_alias']) || !empty($filters['origen_usuario_carnet']) || !empty($filters['origen_usuario_id'])) ? 'cuenta' : 'regional',
+        ] + $report);
     }
 
     public function reporteFacturas(Request $request)
