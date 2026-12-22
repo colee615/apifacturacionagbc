@@ -95,7 +95,7 @@ trait StreamsServiceReports
                     ->values();
 
                 if ($unlinkedCartRows->isEmpty()) continue;
-                foreach ($this->mapServiceReportCartChunk($unlinkedCartRows, $includeAnnulled, $financialOnly) as $payload) {
+                foreach ($this->mapServiceReportCartChunk($unlinkedCartRows, $includeAnnulled, $financialOnly, $includeFiscalMetadata) as $payload) {
                     yield $payload;
                 }
                 unset($cartRows);
@@ -316,7 +316,7 @@ trait StreamsServiceReports
         }
     }
 
-    private function mapServiceReportCartChunk(Collection $cartRows, bool $includeAnnulled, bool $financialOnly = false): Collection
+    private function mapServiceReportCartChunk(Collection $cartRows, bool $includeAnnulled, bool $financialOnly = false, bool $includeFiscalMetadata = false): Collection
     {
         // Financial summaries only load item metadata needed to distinguish
         // contracts and ECA; they do not load full line amounts or recipients.
@@ -331,13 +331,20 @@ trait StreamsServiceReports
         [$cartNotificationBackfillMap] = $this->serviceReportNotificationMaps($seguimientos);
 
         $payloads = $cartRows
-            ->map(fn ($cart) => $this->mapFacturacionCartToVentaPayload(
-                $cart,
-                $cartItemsMap[(int) $cart->id] ?? [],
-                $cartFiscalBackfillMap[(string) $cart->id] ?? null,
-                $cartNotificationBackfillMap[(string) (($cart->codigo_seguimiento_fiscal ?? null) ?: ($cart->codigo_seguimiento ?? ''))] ?? null,
-                false
-            ))
+            ->map(function ($cart) use ($cartItemsMap, $cartFiscalBackfillMap, $cartNotificationBackfillMap, $includeFiscalMetadata) {
+                $linkedVenta = $cartFiscalBackfillMap[(string) $cart->id] ?? null;
+                $tracking = (string) (($cart->codigo_seguimiento_fiscal ?? null) ?: ($cart->codigo_seguimiento ?? ''));
+                $notification = $cartNotificationBackfillMap[$tracking] ?? null;
+                $payload = $this->mapFacturacionCartToVentaPayload(
+                    $cart, $cartItemsMap[(int) $cart->id] ?? [], $linkedVenta, $notification, false
+                );
+                if ($includeFiscalMetadata) {
+                    $payload['tipoEmisionSufe'] = $this->serviceReportEmissionType($notification?->detalle ?? null)
+                        ?: strtoupper(trim((string) data_get($linkedVenta, 'tipo_emision_sufe', '')))
+                        ?: $this->serviceReportEmissionType($cart->respuesta_emision ?? null);
+                }
+                return $payload;
+            })
             ->map(function (array $payload) use ($cartFiscalBackfillMap, $financialCategoryMap, $financialOnly, $includeAnnulled) {
                 $cartId = (int) ($payload['cartId'] ?? 0);
                 if ($financialOnly && isset($financialCategoryMap[$cartId])) {
@@ -500,6 +507,12 @@ trait StreamsServiceReports
                 'status' => $status,
             ];
 
+            if ($includeFiscalMetadata) {
+                $payload['tipoEmisionSufe'] = $this->serviceReportEmissionType($notification?->detalle ?? null)
+                    ?: strtoupper(trim((string) ($venta->tipo_emision_sufe ?? '')))
+                    ?: $this->serviceReportEmissionType($bridgeCart->respuesta_emision ?? null);
+            }
+
             $category = $financialCategoryMaps['venta'][$ventaId]
                 ?? ($cartId > 0 ? ($financialCategoryMaps['cart'][$cartId] ?? null) : null);
             if ($financialOnly && $category !== null) {
@@ -526,6 +539,23 @@ trait StreamsServiceReports
         })->values();
 
         return $financialOnly ? $payloads : $this->attachServiceReportRegional($payloads);
+    }
+
+    private function serviceReportEmissionType($metadata): string
+    {
+        if (is_string($metadata)) {
+            $metadata = json_decode($metadata, true);
+        }
+        if (!is_array($metadata)) {
+            return '';
+        }
+        foreach (['tipoEmision', 'detalle.tipoEmision', 'datos.detalle.tipoEmision', 'factura.tipoEmision'] as $path) {
+            $type = strtoupper(trim((string) data_get($metadata, $path, '')));
+            if ($type !== '') {
+                return $type;
+            }
+        }
+        return '';
     }
 
     private function serviceReportCufFromFiscalMetadata($metadata): string

@@ -11,6 +11,7 @@ final class InvoiceIncidentReport
         $state = strtoupper(trim((string) ($financial['estadoFiscal'] ?? FinancialSale::fiscalState($sale))));
         $state = preg_replace('/[\s-]+/', '_', $state) ?: 'SIN_ESTADO';
         $emissionState = strtoupper(trim((string) ($sale['estado_emision'] ?? '')));
+        $emissionType = strtoupper(trim((string) ($sale['tipoEmisionSufe'] ?? $sale['tipo_emision_sufe'] ?? '')));
         if (in_array($state, ['SIN_ESTADO', 'NO_APLICA'], true)
             && preg_match('/OBSERVAD|RECHAZ|ERROR|FALLID|DESCARTAD|PENDIENT|EMISION_INCIERTA|EMITIENDO|EN_PROCESO|PROCESANDO/', $emissionState)) {
             $state = $emissionState;
@@ -44,6 +45,12 @@ final class InvoiceIncidentReport
             $reason = ($financial['facturaEnContingencia'] ?? false)
                 ? 'Contingencia emitida, pendiente de regularización SEFE'
                 : 'Contingencia sin número de factura o CUF';
+        } elseif ($emissionType === 'CONTINGENCIA'
+            && in_array($state, ['PROCESADA', 'PROCESADO', 'FACTURADA', 'EMITIDO', 'EMITIDA'], true)) {
+            // EXITO for a contingency confirms creation. Local PROCESADA alone
+            // does not establish that SEFE completed regularization.
+            $type = 'PENDIENTE';
+            $reason = 'Contingencia creada, pendiente de confirmar regularización en SEFE';
         } elseif (in_array($medium, ['QR', 'TARJETA NFC'], true)
             && in_array($payment, ['rechazado', 'rechazada', 'fallido'], true)
             && !($financial['documentoEmitido'] ?? false)) {
@@ -90,6 +97,7 @@ final class InvoiceIncidentReport
             'cliente' => $customer ?: 'Sin cliente',
             'medioPago' => $medium,
             'estadoFactura' => $state,
+            'tipoEmision' => $emissionType !== '' ? $emissionType : null,
             'estadoPago' => $payment !== '' ? strtoupper($payment) : 'SIN EVIDENCIA',
             'tipo' => $type,
             'motivo' => $reason,

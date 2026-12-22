@@ -90,6 +90,23 @@ class InvoiceIncidentReportTest extends TestCase
         ]))['tipo']);
     }
 
+    public function test_created_contingencies_with_local_success_remain_in_the_pending_report(): void
+    {
+        $sale = $this->sale([
+            'estado_sufe' => 'PROCESADA', 'tipoEmisionSufe' => 'CONTINGENCIA',
+            'numeroFactura' => '8891', 'cuf' => 'CUF123',
+        ]);
+        $report = InvoiceIncidentReport::build([$sale]);
+        $this->assertCount(1, $report['incidencias']);
+        $this->assertSame(1, $report['resumen']['porTipo']['PENDIENTE']);
+        $this->assertSame('8891', $report['incidencias'][0]['numeroFactura']);
+        $this->assertStringContainsString('regularización', $report['incidencias'][0]['motivo']);
+
+        $this->assertNull(InvoiceIncidentReport::row(array_replace($sale, ['tipoEmisionSufe' => 'EMISION'])));
+        $this->assertNull(InvoiceIncidentReport::row(array_replace($sale, ['estado_sufe' => 'ANULADA'])));
+        $this->assertSame('OBSERVADA', InvoiceIncidentReport::row(array_replace($sale, ['estado_sufe' => 'OBSERVADA']))['tipo']);
+    }
+
     public function test_filters_branch_and_point_including_zero_and_sums_cents(): void
     {
         $rows = [

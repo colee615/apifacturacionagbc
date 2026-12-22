@@ -37,6 +37,7 @@ class InvoiceIncidentReportEndpointTest extends TestCase
         ]);
         $data = $controller->reporteIncidenciasFacturas($request)->getData(true);
         $this->assertSame('cuenta', $data['alcance']);
+        $this->assertTrue($controller->seenFiscalMetadata);
         $this->assertSame('cajera@example.test', $controller->seenFilters['origen_usuario_email']);
         $this->assertSame('12345', $controller->seenFilters['origen_usuario_carnet']);
         $this->assertSame('2026-12-01', $controller->seenFilters['fechaInicio']);
@@ -60,10 +61,12 @@ class IncidentReportTestController extends VentaController
 {
     public array $rows = [];
     public array $seenFilters = [];
+    public bool $seenFiscalMetadata = false;
 
     public function financialReportRows(array $filters, bool $includeFiscalMetadata = false): \Generator
     {
         $this->seenFilters = $filters;
+        $this->seenFiscalMetadata = $includeFiscalMetadata;
         yield from $this->rows;
     }
 }
